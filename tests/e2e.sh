@@ -49,6 +49,14 @@ events() { h events "$PID" --count "$1" --timeout 5000 | jq -s .; }
 # Removes every hook and reads off what is still queued, so each section sees only its own.
 release() { h unhook "$PID" all >/dev/null; h events "$PID" --timeout 200 >/dev/null; }
 
+echo "== startup script: hooked before main, many targets, a call limit, no controller"
+printf '%s\n' '{"cmd":"hook","targets":["packet_send","no_such_function"],"limit":1,"cap":["len=arg2:u32"]}' >"$T/script.jsonl"
+start scripted "LD_PRELOAD=$B/libruntime_hook.so" "RUNTIME_HOOK_SCRIPT=$T/script.jsonl" "RUNTIME_HOOK_OUT=$T/script.out" RUNTIME_HOOK_PROGRAM=target --
+tick; tick; echo quit >&"$IN"; wait "$!"
+want "$(jq -s . "$T/script.out")" '(.[0] | .ok == false and .installed == 1 and (.hooks[1].error | length > 0))
+    and ([.[] | select(.ev == "enter") | .values.len] == [10])
+    and (.[-2].hooks[0] | .calls == 2 and .events == 1 and .dropped == 0)' "script output: refusal, one reported call, both counted"
+
 echo "== preload: symbol, RVA and pattern hooks"
 start main "LD_PRELOAD=$B/libruntime_hook.so" --
 tick; BASE=$TICK

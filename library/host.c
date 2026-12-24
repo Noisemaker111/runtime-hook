@@ -64,6 +64,7 @@ typedef struct {
     _Atomic int active;
     uint32_t flags;
     uint64_t target, patch_at, patch_len, trampoline;
+    uint64_t limit; /* report only this many calls; 0: all. Later calls are still counted. */
     /* Blobs are never freed: a call already inside the hook may still be reading them. */
     uint8_t *prog, *info, *undo;
     size_t prog_len, info_len, undo_len;
@@ -355,12 +356,13 @@ RH_HIDDEN void rh_dispatch_enter(rh_frame *f) {
     if (t && !t->own && !t->busy) {
         t->busy = 1;
         uint64_t call = atomic_fetch_add_explicit(&h->calls, 1, memory_order_relaxed) + 1;
-        uint64_t got = rhb_capture(h->prog, h->prog_len, 0, (uint64_t)(uintptr_t)return_slot, (uint8_t *)f, sizeof *f,
+        uint64_t got = h->limit && call > h->limit ? 1 : rhb_capture(h->prog, h->prog_len, 0, (uint64_t)(uintptr_t)return_slot, (uint8_t *)f, sizeof *f,
                                    NULL, 0, t->scratch, RH_PAYLOAD_MAX);
         if (got == 0) {
             rh_emit_error(h, id, t->tid, call, blood_last_trap_msg());
         } else if (got == 1) {
-            atomic_fetch_add_explicit(&h->filtered, 1, memory_order_relaxed);
+            if (!h->limit || call <= h->limit)
+                atomic_fetch_add_explicit(&h->filtered, 1, memory_order_relaxed);
         } else {
             if (h->flags & RH_EMIT_ENTER) rh_emit(h, id, 0, t, call, (uint32_t)(got - 2));
             if (h->flags & RH_WANT_LEAVE) {
@@ -449,13 +451,14 @@ static uint8_t *rh_copy(const uint8_t *src, size_t n) {
 }
 
 /* Before the patch goes in: everything the dispatcher reads. */
-int32_t rh_hook_publish(uint64_t id, uint64_t target, uint64_t trampoline, uint32_t flags, const uint8_t *prog,
-                        size_t prog_len) {
+int32_t rh_hook_publish(uint64_t id, uint64_t target, uint64_t trampoline, uint32_t flags, uint64_t limit,
+                        const uint8_t *prog, size_t prog_len) {
     if (id == 0 || id >= RH_MAX_HOOKS) return -1;
     rh_hook *h = &rh_hooks[id];
     h->target = target;
     h->trampoline = trampoline;
     h->flags = flags;
+    h->limit = limit;
     h->prog = rh_copy(prog, prog_len);
     h->prog_len = prog_len;
     return h->prog ? 0 : -1;
@@ -537,6 +540,7 @@ typedef struct {
     HANDLE pipe, read_done, write_done;
 #endif
     int stream, failed;
+    int file; /* replies and events go to a file: the startup script has no peer */
     uint32_t owned[16]; /* hooks that live only as long as this connection */
     uint32_t owned_count;
 } rh_conn;
@@ -544,7 +548,7 @@ typedef struct {
 #ifndef _WIN32
 static int rh_write_all(rh_conn *c, const uint8_t *p, size_t n) {
     while (n) {
-        ssize_t put = send(c->fd, p, n, MSG_NOSIGNAL);
+        ssize_t put = c->file ? write(c->fd, p, n) : send(c->fd, p, n, MSG_NOSIGNAL);
         if (put < 0 && errno == EINTR) continue;
         if (put <= 0) return -1;
         p += put;
@@ -873,6 +877,114 @@ static void rh_cleanup(void) {
     if (rh_owner == getpid()) unlink(rh_socket_path); /* a forked child must not remove ours */
 }
 
+/* RUNTIME_HOOK_SCRIPT holds one command per line, run before the program's `main`; replies
+   and events go to RUNTIME_HOOK_OUT. No controller, so no race with the program's startup. */
+static rh_conn rh_script = {.file = 1};
+static pthread_mutex_t rh_script_drain = PTHREAD_MUTEX_INITIALIZER;
+
+static void *rh_script_thread(void *unused) {
+    (void)unused;
+    rh_mark_own_thread();
+    if (blood_thread_enter() != 0) return NULL;
+    while (!rh_script.failed) {
+        pthread_mutex_lock(&rh_script_drain);
+        rh_drain(&rh_script);
+        pthread_mutex_unlock(&rh_script_drain);
+        atomic_store(&rh_consumer_waiting, 1);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!rh_ring_has_work()) {
+            struct pollfd wake = {rh_wake_fd, POLLIN, 0};
+            uint64_t count;
+            if (poll(&wake, 1, -1) > 0 && read(rh_wake_fd, &count, sizeof count) < 0 && errno != EAGAIN) break;
+        }
+        atomic_store(&rh_consumer_waiting, 0);
+    }
+    return NULL;
+}
+
+static void rh_script_command(const char *line, size_t n) {
+    RH_LOCK();
+    if (!rhb_command((uint64_t)(uintptr_t)&rh_script, (const uint8_t *)line, n)) rh_send_trap(&rh_script, "command");
+    RH_UNLOCK();
+}
+
+/* At exit: what is still queued, then each hook's counters and where every module sat. */
+static void rh_script_finish(void) {
+    if (rh_owner != getpid()) return;
+    rh_thread *t = rh_state();
+    if (t) t->busy = 1;
+    if (blood_thread_enter() != 0) return;
+    pthread_mutex_lock(&rh_script_drain);
+    rh_drain(&rh_script);
+    rh_script_command("{\"cmd\":\"list\"}", 14);
+    rh_script_command("{\"cmd\":\"modules\"}", 17);
+    pthread_mutex_unlock(&rh_script_drain);
+}
+
+/* For code already inside the process, such as a JVM agent: one command, its reply in `reply`.
+   Returns the reply's length (which may exceed `cap`), or -1. The command takes effect before
+   this returns, so a function can be hooked before its first call. */
+int64_t rh_command_here(const uint8_t *line, size_t n, uint8_t *reply, size_t cap) {
+    if (rh_owner != getpid() || blood_thread_enter() != 0) return -1;
+    rh_conn c = {.file = 1, .fd = memfd_create("runtime-hook-reply", MFD_CLOEXEC)};
+    if (c.fd < 0) return -1;
+    rh_thread *t = rh_state();
+    int was_busy = t ? t->busy : 0;
+    if (t) t->busy = 1;
+    RH_LOCK();
+    if (!rhb_command((uint64_t)(uintptr_t)&c, (const uint8_t *)line, n)) rh_send_trap(&c, "command");
+    RH_UNLOCK();
+    if (t) t->busy = was_busy;
+    int64_t len = lseek(c.fd, 0, SEEK_CUR);
+    if (len > 0 && cap && pread(c.fd, reply, (size_t)len < cap ? (size_t)len : cap, 0) < 0) len = -1;
+    close(c.fd);
+    return len;
+}
+
+/* RUNTIME_HOOK_PROGRAM names the executable the script is for, so a shell or launcher that
+   starts it passes the script on untouched. */
+static int rh_script_wanted(void) {
+    const char *wanted = getenv("RUNTIME_HOOK_PROGRAM");
+    if (!wanted) return 1;
+    char path[4096];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    if (n <= 0) return 0;
+    path[n] = 0;
+    const char *name = strrchr(path, '/');
+    return strcmp(name ? name + 1 : path, wanted) == 0;
+}
+
+/* A script that cannot run stops the program: running it unhooked would look like silence. */
+static void rh_run_script(const char *path) {
+    const char *out = getenv("RUNTIME_HOOK_OUT");
+    FILE *script = fopen(path, "re");
+    rh_script.fd = out ? open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+    if (!script || rh_script.fd < 0 || blood_thread_enter() != 0) {
+        fprintf(stderr, "runtime-hook: cannot run RUNTIME_HOOK_SCRIPT=%s into RUNTIME_HOOK_OUT=%s: %s\n", path,
+                out ? out : "(unset)", strerror(errno));
+        _exit(97);
+    }
+    uint64_t none = 0;
+    atomic_compare_exchange_strong(&rh_subscriber, &none, (uint64_t)(uintptr_t)&rh_script);
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, script)) > 0) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+        if (n > 0) rh_script_command(line, (size_t)n);
+    }
+    free(line);
+    fclose(script);
+    /* Programs this one starts are not traced, and must not overwrite the output. */
+    unsetenv("RUNTIME_HOOK_SCRIPT");
+    unsetenv("RUNTIME_HOOK_OUT");
+    atexit(rh_script_finish);
+    if (rh_spawn(rh_script_thread, NULL) != 0) {
+        fprintf(stderr, "runtime-hook: cannot start the event writer\n");
+        _exit(97);
+    }
+}
+
 __attribute__((constructor)) static void rh_start(void) {
     const char *failed = NULL;
     rh_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -884,10 +996,19 @@ __attribute__((constructor)) static void rh_start(void) {
         atexit(rh_cleanup);
         if (rh_spawn(rh_accept_thread, NULL) != 0) failed = "cannot start the server thread";
     }
-    if (failed) fprintf(stderr, "runtime-hook: NOT ACTIVE in pid %d: %s (%s)\n", (int)getpid(), failed, strerror(errno));
+    const char *script = getenv("RUNTIME_HOOK_SCRIPT");
+    if (failed) {
+        fprintf(stderr, "runtime-hook: NOT ACTIVE in pid %d: %s (%s)\n", (int)getpid(), failed, strerror(errno));
+        if (script) _exit(97);
+    } else if (script && rh_script_wanted()) {
+        rh_run_script(script);
+    }
 }
 
 #else
+
+/* The in-process command entry is Linux only; nothing has needed it on Windows. */
+int64_t rh_command_here(const uint8_t *line, size_t n, uint8_t *reply, size_t cap) { return -1; }
 
 static DWORD WINAPI rh_conn_thread(void *arg) {
     rh_conn *c = arg;

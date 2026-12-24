@@ -53,6 +53,7 @@ static uint64_t rhp_remap(uint64_t ip, const uint64_t *map, size_t words) {
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -106,6 +107,13 @@ static int64_t rhp_read_file(const char *path, uint8_t *out, size_t cap) {
     if (fd < 0) {
         rhp_set_error("open %s: %s", path, strerror(errno));
         return -1;
+    }
+    /* A file that states its size and does not fit is answered without reading it, so the
+       caller's second try is the only read. /proc files state 0 and are read through. */
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size > cap) {
+        close(fd);
+        return (int64_t)st.st_size;
     }
     size_t total = 0;
     char sink[RHP_PAGE_BYTES];

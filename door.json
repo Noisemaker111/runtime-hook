@@ -1,0 +1,12 @@
+{
+  "trunk": "main",
+  "format": [{ "name": "whitespace and conflict markers", "run": "git diff --check {base} {sha}" }],
+  "tests": [
+    {
+      "name": "blood test (hooks a live process)",
+      "when": ["**/*.blood", "**/*.c", "**/*.h", "tests/**", "scripts/build.sh"],
+      "run": "blood pkg fetch && blood test"
+    }
+  ],
+  "leak": { "public": true }
+}

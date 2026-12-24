@@ -7,8 +7,9 @@ drives it over a local channel and prints one JSON object per line. Written in B
 small C11 shim for the parts that are the operating system or the CPU. No scripting engine.
 
 x86-64-v3 only (AVX2). Works natively on Linux x86-64 and Windows x86-64.
-**Not tried yet:** ARK, Factorio, or any other real game. The proof so far is a small
-test program and the C library.
+Used on two large real targets on Linux: OpenJDK 21 booting a Minecraft server (600 native
+methods hooked as the VM bound them, 67 million calls, none refused) and the 86 MB ARK: Survival
+Evolved dedicated server (UE4), hooked before `main`. **Not tried yet:** Windows games.
 
 On Linux a hooked call that sends an event costs about 0.8 µs, and one its `--when` condition
 rejects about 0.18 µs, on a busy machine ([details](#cost), with Frida beside it).
@@ -34,6 +35,25 @@ LD_PRELOAD=$(runtime-hook lib) ./program      # Linux
 
 Then:
 
+Or have the hooks in place before the program's `main`, with no controller and no race against
+its startup: one command per line in a file, replies and events written to another.
+
+```sh
+cat > hooks.jsonl <<'END'
+{"cmd":"hook","targets":["UWorld::Tick","UNetDriver::TickFlush"],"cap":["this=arg0:ptr"],"limit":3}
+END
+LD_PRELOAD=$(runtime-hook lib) RUNTIME_HOOK_SCRIPT=hooks.jsonl RUNTIME_HOOK_OUT=trace.jsonl ./program
+```
+
+`RUNTIME_HOOK_PROGRAM=name` runs the script only in that executable, so a shell or launcher that
+starts it passes the script on. Programs it starts in turn are not traced. At exit the trace ends
+with each hook's counters and the loaded modules (a program that calls `_exit` or crashes does
+not write them). Linux only.
+
+Code already inside the process, such as a JVM agent, can send a command without the channel:
+`int64_t rhb_run(const uint8_t *line, size_t n, uint8_t *reply, size_t cap)`. The hook is in
+place when it returns.
+
 ```sh
 runtime-hook symbols PID damage
 runtime-hook hook PID damage_player --cap 'name=arg0->+20:cstr' --cap 'amount=farg0:f32' \
@@ -51,9 +71,15 @@ runtime-hook unhook PID all
 `trace PID TARGET ...` does hook, print, unhook in one go. A `trace` hook is removed even if
 the command is killed. `runtime-hook --help` lists every command.
 
-**Where to hook** (`TARGET`): `symbol`, `module!symbol`, `module+0xRVA`, `+0xRVA` (main
+`hook` takes several targets at once (they share the options and the symbol tables, and each
+refusal is listed against its target). `--limit N` reports only the first N calls of each and
+keeps counting the rest, so a hot function can be left in a long trace.
+
+**Where to hook** (`TARGET`): `symbol`, `Class::method`, `module!symbol`, `module+0xRVA`, `+0xRVA` (main
 program), `0xADDRESS`, or `pattern:48 89 ?? e8` / `module!pattern:...`. A pattern must match
-exactly once.
+exactly once. `Class::method` names the one C++ symbol with that name (overloads are listed, not
+guessed). A file `<module>.map` beside a module, one `hex-address hex-size name` per line, names
+what the module itself does not, as for a shipped game server.
 
 **What to read** (`EXPR`): start at `argN` (integer or pointer argument), `fargN` (float),
 `ret`, `retf`, a register, `@symbol` or an address; each `->+OFF` follows a pointer; end with a

@@ -2,6 +2,7 @@
 namespace runtime_hook
 
 pub shareable extern service Host {
+    fn rh_command_here(line: [u8], mut reply: [u8]) -> i64 = "rh_command_here";
     fn rh_send(conn: u64, bytes: [u8]) -> i32 = "rh_send";
     fn rh_subscribe(conn: u64) -> i32 = "rh_subscribe";
     fn rh_hook_own(conn: u64, id: u64) -> i32 = "rh_hook_own";
@@ -9,7 +10,7 @@ pub shareable extern service Host {
     fn rh_own_address() -> u64 = "rh_own_address";
     fn rh_hook_limit() -> u64 = "rh_hook_limit";
     fn rh_hook_reserve() -> u64 = "rh_hook_reserve";
-    fn rh_hook_publish(id: u64, target: u64, trampoline: u64, flags: u32, prog: [u8]) -> i32 = "rh_hook_publish";
+    fn rh_hook_publish(id: u64, target: u64, trampoline: u64, flags: u32, limit: u64, prog: [u8]) -> i32 = "rh_hook_publish";
     fn rh_hook_activate(id: u64, patch_at: u64, patch_len: u64, info: [u8], undo: [u8]) -> i32 = "rh_hook_activate";
     fn rh_hook_retire(id: u64) = "rh_hook_retire";
     fn rh_hook_info(id: u64, mut out: [u8]) -> i64 = "rh_hook_info";
@@ -84,19 +85,59 @@ priv fn labelled(text: str, abi: i32, phase: u8) -> Op needs { hooking.Platform 
     compile_expr(text.clone(), abi, phase)?
 }
 
-priv fn add_hook(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
-    let spec: str = field(line, "target")?
-    let name: str = field(line, "name")?
+/// `hook` takes one `target` or many `targets`; many share the options and the symbol tables.
+priv fn add_hooks(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
+    let many: Vec<str> = words(line, "targets")?
+    let resolver: hooking.Resolver = hooking.Resolver.open()?
+    if many.is_empty() {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,")
+        out.push_bytes(add_hook(conn, line, field(line, "target")?, field(line, "name")?, mut resolver)?.view_of())
+        out.push_str("}")
+        return out
+    }
+    let done: std.bytes.Bytes = std.bytes.Bytes.new()
+    let refused: u64 = 0u64
+    for i in 0..many.len() {
+        if i > 0u64 { done.push_byte(',') }
+        done.push_byte('{')
+        let why: str = ""
+        try {
+            done.push_bytes(add_hook(conn, line, many[i].clone(), "", mut resolver)?.view_of())
+        } catch {
+            hooking.HookError { why: w } => { why = w.clone() },
+            std.json.Bad { .. } => { why = "bad hook options" },
+        }
+        if why.len() > 0u64 {
+            refused += 1u64
+            done.push_str("\"target\":")
+            put_json_str(mut done, many[i])
+            key_str(mut done, "error", why)
+        }
+        done.push_byte('}')
+    }
+    // Refusals are listed per target; `ok` says whether all of them took.
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(if refused == 0u64 { "{\"ok\":true" } else { "{\"ok\":false" })
+    key_u64(mut out, "installed", many.len() - refused)
+    key_u64(mut out, "refused", refused)
+    out.push_str(",\"hooks\":[")
+    out.push_bytes(done.view_of())
+    out.push_str("]}")
+    out
+}
+
+priv fn add_hook(conn: u64, line: [u8], spec: str, name: str, mut resolver: hooking.Resolver) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
+    let name: str = name.clone()
     if name.len() == 0u64 { name = spec.clone() }
-    let target: hooking.Resolved = hooking.resolve(spec)?
-    let modules: Vec<hooking.Module> = hooking.loaded_modules()?
+    let target: hooking.Resolved = hooking.Resolver.find(mut resolver, spec)?
     let executable: bool = false
     let own: bool = false
     let ours: u64 = Host.rh_own_address()
-    for i in 0..modules.len() {
-        if modules[i].executable(target.addr) {
+    for i in 0..resolver.modules.len() {
+        if resolver.modules[i].executable(target.addr) {
             executable = true
-            own = modules[i].holds(ours)
+            own = resolver.modules[i].holds(ours)
         }
     }
     if !executable { fail hooking.HookError { why: "${hooking.x86.hex(target.addr)} is not code in any loaded module" } }
@@ -129,7 +170,8 @@ priv fn add_hook(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platf
     if hooking.Platform.rhp_code_write(page + THUNK_AT, thunk.view_of()) != 0i32 {
         fail hooking.HookError { why: "cannot write the thunk: ${hooking.last_error()}" }
     }
-    if Host.rh_hook_publish(id, target.addr, page, flags, prog.view_of()) != 0i32 { fail hooking.HookError { why: "out of memory" } }
+    let limit: u64 = try { std.json.Cursor.new(line).field("limit")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    if Host.rh_hook_publish(id, target.addr, page, flags, limit, prog.view_of()) != 0i32 { fail hooking.HookError { why: "out of memory" } }
     let d: hooking.Detour = hooking.install(target.addr, page + THUNK_AT, page, target.size)?
 
     let info: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -160,11 +202,7 @@ priv fn add_hook(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platf
         drop_hook(id)?
         fail hooking.HookError { why: "one connection can own at most 16 hooks" }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("{\"ok\":true,")
-    out.push_bytes(info.view_of())
-    out.push_str("}")
-    out
+    info
 }
 
 priv fn drop_hook(id: u64) -> () needs { hooking.Platform, Host } fails { hooking.HookError } {
@@ -330,7 +368,7 @@ priv fn pong(line: [u8]) -> std.bytes.Bytes needs { hooking.Platform } {
 priv fn run_command(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
     let cmd: str = field(line, "cmd")?
     if cmd == "ping" { return pong(line) }
-    if cmd == "hook" { return add_hook(conn, line)? }
+    if cmd == "hook" { return add_hooks(conn, line)? }
     if cmd == "unhook" { return unhook(line)? }
     if cmd == "list" { return list_hooks() }
     if cmd == "modules" { return list_modules()? }
@@ -376,4 +414,12 @@ pub fn rhb_format(conn: u64, prog: [u8], record: [u8]) -> u64 needs { Host } {
     let line: std.bytes.Bytes = format_event(prog, record)
     let _ = Host.rh_send(conn, line.view_of())
     1u64
+}
+
+/// For code already inside the process, such as a JVM agent: one command line, its reply in
+/// `reply`. Returns the reply's length (which may exceed the room), or -1. The command has
+/// taken effect on return, so a function can be hooked before its first call.
+@export("rhb_run")
+pub fn rhb_run(line: [u8], mut reply: [u8]) -> i64 needs { Host } {
+    Host.rh_command_here(line, mut reply)
 }
