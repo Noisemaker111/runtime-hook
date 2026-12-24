@@ -6,14 +6,18 @@ struct fields, matrices, packets. Change them, then take the hook out again. A l
 drives it over a local channel and prints one JSON object per line. Written in Blood with a
 small C11 shim for the parts that are the operating system or the CPU. No scripting engine.
 
-x86-64-v3 only (AVX2). Works on Linux, and the cross-built Windows version works under Wine.
-**Not tried yet:** real Windows, ARK, Factorio, or any other real game. The proof so far is a small
+x86-64-v3 only (AVX2). Works natively on Linux x86-64 and Windows x86-64.
+**Not tried yet:** ARK, Factorio, or any other real game. The proof so far is a small
 test program and the C library.
 
-On Linux a hooked call costs about 0.1–0.2 µs; each memory read adds about 1.5 µs ([details](#cost)).
+On Linux a hooked call costs about 0.1–0.2 µs; on Windows about 0.09–0.27 µs; each memory read adds about 1.5 µs ([details](#cost)).
 
 ```sh
-scripts/install.sh          # ~/.local/bin/runtime-hook and ~/.local/lib/runtime-hook/
+scripts/install.sh          # Linux: ~/.local/bin/runtime-hook and ~/.local/lib/runtime-hook/
+```
+
+```powershell
+pwsh -File scripts/install.ps1   # Windows: %USERPROFILE%\.local\bin\runtime-hook.exe and ...\lib\runtime-hook\runtime_hook.dll
 ```
 
 Needs Blood 0.0.19 and clang.
@@ -121,6 +125,7 @@ arguments, up to six).
 ```sh
 blood test            # core, decoder against objdump over libc, live end-to-end on Linux
 tests/windows.sh      # cross-build and run under Wine (needs an xwin SDK)
+pwsh -File tests/windows.ps1   # native Windows x64 live end-to-end verification
 ```
 
 `tests/target.c` is the program being hooked. The end-to-end run needs jq and binutils.

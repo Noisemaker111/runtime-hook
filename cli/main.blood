@@ -272,7 +272,7 @@ priv fn library_path(explicit: str) -> str needs { Client, hooking.Platform } fa
     let places: Vec<str> = if explicit.len() > 0u64 {
         [explicit.clone()]
     } else if windows {
-        ["$dir\\runtime_hook.dll"]
+        ["$dir\\runtime_hook.dll", "$dir\\..\\lib\\runtime-hook\\runtime_hook.dll"]
     } else {
         ["$dir/libruntime_hook.so", "$dir/../lib/runtime-hook/libruntime_hook.so"]
     }
