@@ -6,7 +6,11 @@ struct fields, matrices, packets. Change them, then take the hook out again. A l
 drives it over a local channel and prints one JSON object per line. Written in Blood with a
 small C11 shim for the parts that are the operating system or the CPU. No scripting engine.
 
-x86-64-v3 only (AVX2). Proven on Linux; the Windows build is proven under Wine, not on real Windows.
+x86-64-v3 only (AVX2). Works on Linux, and the cross-built Windows version works under Wine.
+**Not tried yet:** real Windows, ARK, Factorio, or any other real game. The proof so far is a small
+test program and the C library.
+
+On Linux a hooked call costs about 0.1–0.2 µs; each memory read adds about 1.5 µs ([details](#cost)).
 
 ```sh
 scripts/install.sh          # ~/.local/bin/runtime-hook and ~/.local/lib/runtime-hook/
@@ -120,3 +124,7 @@ tests/windows.sh      # cross-build and run under Wine (needs an xwin SDK)
 ```
 
 `tests/target.c` is the program being hooked. The end-to-end run needs jq and binutils.
+
+## License
+
+[MIT](LICENSE)
