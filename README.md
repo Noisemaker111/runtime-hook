@@ -10,7 +10,7 @@ x86-64-v3 only (AVX2). Works natively on Linux x86-64 and Windows x86-64.
 **Not tried yet:** ARK, Factorio, or any other real game. The proof so far is a small
 test program and the C library.
 
-On Linux a hooked call costs about 0.1–0.2 µs; on Windows about 0.09–0.27 µs; each memory read adds about 1.5 µs ([details](#cost)).
+On Linux a hooked call costs about 0.14–0.37 µs, and a memory read adds about 2.2 µs; on Windows, as measured by its own test, about 0.09–0.27 µs ([details](#cost)).
 
 ```sh
 scripts/install.sh          # Linux: ~/.local/bin/runtime-hook and ~/.local/lib/runtime-hook/
@@ -81,21 +81,23 @@ target's memory.
 
 ## Cost
 
-Measured with `scripts/bench.sh` on a busy 8-core Linux x86-64 machine, per call:
+Measured with `scripts/build.sh && python3 -I scripts/bench.py` against the test program, on a busy
+8-thread Linux x86-64 machine (load average about 13). Medians of 9 rounds, per call:
 
 | | ns |
 |---|---|
 | not hooked | 2 |
-| hooked, filtered out by `--when` | 90 |
-| entry event | 90 |
-| two registers | 160 |
-| entry and return | 220 |
-| each memory read | about 1500 more |
+| hooked, filtered out by `--when` | 150 |
+| entry event | 140 |
+| two registers | 270 |
+| entry and return | 370 |
+| one memory read | 2300 |
 
 Memory is read through the kernel, so a bad pointer is an error rather than a crash; that is
-the price of a read. A `ping` round trip is about 20 µs typical and under 1 ms at the 99th
-percentile even with the machine heavily loaded; the worst single ones reach a few
-milliseconds. An event reaches a waiting reader in about 0.1 ms.
+the price of a read. Attaching to a running process takes about 19 ms, installing or removing a
+hook about 4 ms (95th percentile 11 ms), including starting the command. A `ping` round trip is
+about 20 µs typical and under 1 ms at the 99th percentile even with the machine heavily loaded;
+the worst single ones reach a few milliseconds. An event reaches a waiting reader in about 0.1 ms.
 
 ## Limits
 
