@@ -1,0 +1,150 @@
+{
+ "title": "runtime-hook vs tuned Frida, live ARK server",
+ "accentPrefix": "runtime-hook",
+ "subtitle": "Shorter bar is less load on the server \u00b7 about 16000 hooked calls per second",
+ "legend": {
+  "ours": "runtime-hook",
+  "baseline-warm": "Frida, tuned (native batching)"
+ },
+ "repoUrl": "github.com/Noisemaker111/runtime-hook",
+ "caveats": [
+  "On the whole server process the two cost about the same; runtime-hook moves the work off the game thread.",
+  "Idle server, no players; 6 paired 4 s rounds on a busy 8-thread machine. CPU seconds and RAM are the whole server's."
+ ],
+ "provenance": {
+  "commit": "f5431b5",
+  "command": "python bench_ark.py --hook runtime-hook --uid UID --rounds 6 --seconds 4 --no-plain-frida --out scripts/bench_ark.results.json",
+  "capturedAt": "2026-12-24T21:41:00Z",
+  "inputs": [
+   {
+    "name": "ShooterGameServer",
+    "sha256": "7e7ded49e0c658e74199801d79630bd33da407d3e468e039837bf61a9de7c520"
+   },
+   {
+    "name": "libruntime_hook.so",
+    "sha256": "a8e9472d4f46b668edf3b3beee4fd96f43b685b88b1afbb74a90d54d0681b57a"
+   }
+  ],
+  "machine": {
+   "cpu": "x86-64, 8 threads",
+   "ramGb": 62,
+   "os": "Linux 6.8",
+   "loadAvg": [
+    11.8,
+    15.4,
+    15.0
+   ]
+  }
+ },
+ "methodology": {
+  "pairedAlternating": true,
+  "rounds": 6,
+  "coldCacheMeasured": false,
+  "warmCacheMeasured": true,
+  "coldEvictionVerified": false,
+  "coldCacheNotApplicableReason": "live in-memory hooks in a running server; no file cache",
+  "scale": "linear"
+ },
+ "sections": [
+  {
+   "heading": "Same hooks, same captured values, nothing dropped",
+   "kind": "same-job",
+   "tasks": [
+    {
+     "title": "Game-thread time per hooked call",
+     "note": "what the server's frame loop pays",
+     "unit": "\u00b5s",
+     "cacheState": "warm",
+     "targetKind": "real",
+     "targetDescription": "Running ARK: Survival Evolved dedicated server (86 MB UE4 binary), TheIsland",
+     "sameWork": {
+      "verified": true,
+      "droppedItems": 0,
+      "parityMetric": "same 2 functions, same 3 captured values, every call delivered, 0 events lost"
+     },
+     "bars": [
+      {
+       "label": "runtime-hook",
+       "value": 3.84,
+       "display": "3.8 \u00b5s",
+       "role": "ours",
+       "samples": [
+        3.82,
+        3.9,
+        3.86,
+        3.83,
+        3.96,
+        3.53
+       ],
+       "cpuSeconds": 0.85,
+       "peakRamMb": 6036
+      },
+      {
+       "label": "Frida, tuned",
+       "value": 8.36,
+       "display": "8.4 \u00b5s",
+       "role": "baseline-warm",
+       "samples": [
+        8.42,
+        8.25,
+        8.82,
+        7.75,
+        8.31,
+        8.49
+       ],
+       "cpuSeconds": 0.94,
+       "peakRamMb": 6034
+      }
+     ]
+    },
+    {
+     "title": "Extra CPU for the whole server process",
+     "note": "milliseconds of CPU per second of server time",
+     "unit": "ms/s",
+     "cacheState": "warm",
+     "targetKind": "real",
+     "targetDescription": "Running ARK: Survival Evolved dedicated server (86 MB UE4 binary), TheIsland",
+     "sameWork": {
+      "verified": true,
+      "droppedItems": 0,
+      "parityMetric": "same 2 functions, same 3 captured values, every call delivered, 0 events lost"
+     },
+     "bars": [
+      {
+       "label": "runtime-hook",
+       "value": 114.94,
+       "display": "115 ms/s",
+       "role": "ours",
+       "samples": [
+        97.2,
+        99.25,
+        131.71,
+        107.45,
+        127.12,
+        122.42
+       ],
+       "cpuSeconds": 0.85,
+       "peakRamMb": 6036
+      },
+      {
+       "label": "Frida, tuned",
+       "value": 131.03,
+       "display": "131 ms/s",
+       "role": "baseline-warm",
+       "samples": [
+        117.12,
+        104.87,
+        157.28,
+        117.4,
+        144.66,
+        162.38
+       ],
+       "cpuSeconds": 0.94,
+       "peakRamMb": 6034
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

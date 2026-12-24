@@ -113,6 +113,30 @@ new measurement.
 
 ## Cost
 
+### On a live game server
+
+![runtime-hook and tuned Frida hooking the same two hot functions of a running ARK server](scripts/bench_ark.png)
+
+A disposable ARK: Survival Evolved dedicated server (UE4, idle and ticking), with
+`AActor::Tick` and `UObject::ProcessEvent` hooked, about 16,000 calls a second, both pointer
+arguments and one memory read per call, every call delivered. Medians of 6 alternating rounds
+on a busy 8-thread machine:
+
+| added by the hooks | runtime-hook | Frida, tuned |
+|---|---|---|
+| game thread, per call | 3.8 µs | 8.4 µs |
+| whole server process, CPU per second | 115 ms | 131 ms |
+
+runtime-hook takes less than half as much from the game thread; counted over the whole process
+the two are close. The per-call figure is mostly the memory read. An earlier run of 3 clean
+rounds also measured Frida's usual JavaScript hook, one message per call: 17.9 µs per call on
+the game thread and 930 ms of process CPU per second, against 3.6 µs and 100 ms for
+runtime-hook. It is not charted: in later runs it often failed to finish a window inside the
+time limit. `scripts/bench_ark.py` repeats both; raw samples are in
+`scripts/bench_ark.results.json` and `scripts/bench_ark_plain_frida.results.json`.
+
+### On a test program
+
 Against Frida 17.32.3, the same work per call, on a busy 8-thread Linux x86-64 machine (load
 average 10 to 19). Medians of 9 alternating rounds; every run checked that no call and no event
 was lost. "Frida, tuned" filters in a native CModule and sends one message per 2,000 calls.

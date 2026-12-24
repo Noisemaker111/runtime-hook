@@ -1008,7 +1008,10 @@ __attribute__((constructor)) static void rh_start(void) {
 #else
 
 /* The in-process command entry is Linux only; nothing has needed it on Windows. */
-int64_t rh_command_here(const uint8_t *line, size_t n, uint8_t *reply, size_t cap) { return -1; }
+int64_t rh_command_here(const uint8_t *line, size_t n, uint8_t *reply, size_t cap) {
+    (void)line, (void)n, (void)reply, (void)cap;
+    return -1;
+}
 
 static DWORD WINAPI rh_conn_thread(void *arg) {
     rh_conn *c = arg;

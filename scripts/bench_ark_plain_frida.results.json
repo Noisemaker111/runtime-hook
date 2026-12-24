@@ -1,0 +1,259 @@
+{
+ "target": "ShooterGameServer (ARK: Survival Evolved, Linux), TheIsland, idle and ticking",
+ "binary_sha256": "7e7ded49e0c658e74199801d79630bd33da407d3e468e039837bf61a9de7c520",
+ "frida": "17.32.3",
+ "hooks": {
+  "AActor::Tick": "0x25181c0",
+  "UObject::ProcessEvent": "0x1d34e20"
+ },
+ "captures": [
+  "this=arg0:ptr",
+  "a=arg1:ptr",
+  "vt=arg0->+0:ptr"
+ ],
+ "window_s": 3.0,
+ "calls_per_s": 14429,
+ "load_at_start": [
+  8.603515625,
+  5.982421875,
+  5.6962890625
+ ],
+ "load_at_end": [
+  6.8125,
+  5.97802734375,
+  5.71533203125
+ ],
+ "threads": 8,
+ "unhooked_game_thread_ms_per_s": [
+  53.34,
+  57.86,
+  60.83
+ ],
+ "summary": {
+  "RuntimeHook": {
+   "added_game_thread_ms_per_s": {
+    "median": 52.3,
+    "samples": [
+     40.31,
+     52.3,
+     61.75
+    ]
+   },
+   "added_process_ms_per_s": {
+    "median": 99.85,
+    "samples": [
+     79.99,
+     116.66,
+     99.85
+    ]
+   },
+   "game_thread_us_per_call": {
+    "median": 3.62,
+    "samples": [
+     3.0,
+     3.62,
+     3.71
+    ]
+   },
+   "events_delivered": 178186,
+   "events_dropped": 0
+  },
+  "Frida": {
+   "added_game_thread_ms_per_s": {
+    "median": 279.53,
+    "samples": [
+     241.19,
+     279.53,
+     291.57
+    ]
+   },
+   "added_process_ms_per_s": {
+    "median": 929.92,
+    "samples": [
+     776.13,
+     929.92,
+     939.94
+    ]
+   },
+   "game_thread_us_per_call": {
+    "median": 17.92,
+    "samples": [
+     17.92,
+     19.37,
+     17.5
+    ]
+   },
+   "events_delivered": 173665,
+   "events_dropped": 0
+  },
+  "FridaTuned": {
+   "added_game_thread_ms_per_s": {
+    "median": 117.43,
+    "samples": [
+     91.78,
+     123.35,
+     117.43
+    ]
+   },
+   "added_process_ms_per_s": {
+    "median": 106.66,
+    "samples": [
+     89.99,
+     129.99,
+     106.66
+    ]
+   },
+   "game_thread_us_per_call": {
+    "median": 7.05,
+    "samples": [
+     6.82,
+     8.55,
+     7.05
+    ]
+   },
+   "events_delivered": 176064,
+   "events_dropped": 0
+  }
+ },
+ "rounds": [
+  {
+   "Nothing": {
+    "game_thread_ms_per_s": 997.51,
+    "process_ms_per_s": 1006.56,
+    "events_delivered": 0,
+    "events_dropped": 0,
+    "hooked_s": 4.0,
+    "load": 8.31
+   },
+   "RuntimeHook": {
+    "game_thread_ms_per_s": 252.63,
+    "process_ms_per_s": 346.41,
+    "events_delivered": 61791,
+    "events_dropped": 0,
+    "hooked_s": 5.03,
+    "load": 8.05
+   },
+   "Frida": {
+    "game_thread_ms_per_s": 290.61,
+    "process_ms_per_s": 849.84,
+    "events_delivered": 52143,
+    "events_dropped": 0,
+    "hooked_s": 4.51,
+    "load": 8.21
+   },
+   "FridaTuned": {
+    "game_thread_ms_per_s": 153.53,
+    "process_ms_per_s": 169.98,
+    "events_delivered": 52695,
+    "events_dropped": 0,
+    "hooked_s": 4.51,
+    "load": 7.79
+   }
+  },
+  {
+   "FridaTuned": {
+    "game_thread_ms_per_s": 145.12,
+    "process_ms_per_s": 163.32,
+    "events_delivered": 52569,
+    "events_dropped": 0,
+    "hooked_s": 4.51,
+    "load": 7.4
+   },
+   "Frida": {
+    "game_thread_ms_per_s": 294.53,
+    "process_ms_per_s": 849.46,
+    "events_delivered": 52345,
+    "events_dropped": 0,
+    "hooked_s": 4.52,
+    "load": 7.53
+   },
+   "RuntimeHook": {
+    "game_thread_ms_per_s": 93.65,
+    "process_ms_per_s": 153.32,
+    "events_delivered": 53831,
+    "events_dropped": 0,
+    "hooked_s": 5.02,
+    "load": 7.25
+   },
+   "Nothing": {
+    "game_thread_ms_per_s": 53.34,
+    "process_ms_per_s": 73.33,
+    "events_delivered": 0,
+    "events_dropped": 0,
+    "hooked_s": 4.0,
+    "load": 6.99
+   }
+  },
+  {
+   "Nothing": {
+    "game_thread_ms_per_s": 57.86,
+    "process_ms_per_s": 79.99,
+    "events_delivered": 0,
+    "events_dropped": 0,
+    "hooked_s": 4.0,
+    "load": 6.99
+   },
+   "RuntimeHook": {
+    "game_thread_ms_per_s": 110.16,
+    "process_ms_per_s": 196.65,
+    "events_delivered": 57715,
+    "events_dropped": 0,
+    "hooked_s": 5.02,
+    "load": 6.98
+   },
+   "Frida": {
+    "game_thread_ms_per_s": 337.39,
+    "process_ms_per_s": 1009.91,
+    "events_delivered": 58262,
+    "events_dropped": 0,
+    "hooked_s": 4.52,
+    "load": 6.82
+   },
+   "FridaTuned": {
+    "game_thread_ms_per_s": 181.21,
+    "process_ms_per_s": 209.98,
+    "events_delivered": 60860,
+    "events_dropped": 0,
+    "hooked_s": 4.51,
+    "load": 6.82
+   }
+  },
+  {
+   "FridaTuned": {
+    "game_thread_ms_per_s": 178.26,
+    "process_ms_per_s": 199.98,
+    "events_delivered": 62635,
+    "events_dropped": 0,
+    "hooked_s": 4.51,
+    "load": 6.51
+   },
+   "Frida": {
+    "game_thread_ms_per_s": 352.4,
+    "process_ms_per_s": 1033.26,
+    "events_delivered": 63058,
+    "events_dropped": 0,
+    "hooked_s": 4.51,
+    "load": 6.95
+   },
+   "RuntimeHook": {
+    "game_thread_ms_per_s": 122.58,
+    "process_ms_per_s": 193.17,
+    "events_delivered": 66640,
+    "events_dropped": 0,
+    "hooked_s": 5.02,
+    "load": 6.8
+   },
+   "Nothing": {
+    "game_thread_ms_per_s": 60.83,
+    "process_ms_per_s": 93.32,
+    "events_delivered": 0,
+    "events_dropped": 0,
+    "hooked_s": 4.0,
+    "load": 6.81
+   }
+  }
+ ],
+ "excluded_rounds": {
+  "1": "the server was still loading: its unhooked window used 998 ms of game thread per second"
+ }
+}
