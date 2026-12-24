@@ -9,7 +9,9 @@ small C11 shim for the parts that are the operating system or the CPU. No script
 x86-64-v3 only (AVX2). Works natively on Linux x86-64 and Windows x86-64.
 Used on two large real targets on Linux: OpenJDK 21 booting a Minecraft server (600 native
 methods hooked as the VM bound them, 67 million calls, none refused) and the 86 MB ARK: Survival
-Evolved dedicated server (UE4), hooked before `main`. **Not tried yet:** Windows games.
+Evolved dedicated server (UE4), hooked before `main`. On Windows it has been injected into a
+running ARK client, hooking its tick, network and script functions with no crash and no events
+dropped ([cost](#in-a-windows-game)).
 
 On Linux a hooked call that sends an event costs about 0.8 µs, and one its `--when` condition
 rejects about 0.18 µs, on a busy machine ([details](#cost), with Frida beside it).
@@ -106,6 +108,9 @@ The channel is local and owner-only: a Unix socket under `/tmp/runtime-hook-<uid
 named pipe `\\.\pipe\runtime-hook-<pid>`. Anyone who can use it can read and write the
 target's memory.
 
+Events a removed hook already queued stay queued until read, so drain with `events` before a
+new measurement.
+
 ## Cost
 
 Against Frida 17.32.3, the same work per call, on a busy 8-thread Linux x86-64 machine (load
@@ -139,6 +144,20 @@ the price of a read. Attaching to a running process takes about 19 ms, installin
 hook about 4 ms (95th percentile 11 ms), including starting the command. A `ping` round trip is
 about 20 µs typical and under 1 ms at the 99th percentile even with the machine heavily loaded;
 the worst single ones reach a few milliseconds. An event reaches a waiting reader in about 0.1 ms.
+
+### In a Windows game
+
+ARK: Survival Evolved client v361.7, injected while in a world. Network send and receive
+functions traced for 10.7 s gave 4,223 events with no gap in the call numbers. `ping` over
+2,000 round trips: median 15 µs, 99th percentile 36 µs, worst 377 µs.
+
+Cost on `UObject::ProcessEvent`, about 257 calls a frame (48,000 a second), from game-thread
+cycles per frame over 12 paired 4 s windows; 2.61 million calls, none dropped:
+
+| hook | per call | per frame (4.31 ms game thread) |
+|---|---|---|
+| entry event and one `u32` read | 2.5 µs median (1.35 to 5.3) | +0.66 ms |
+| rejected by `--when` | not measurable, noise about 2 µs | not measurable |
 
 ## Limits
 
