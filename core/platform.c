@@ -391,7 +391,8 @@ static int rhp_stop_world(uint64_t lo, uint64_t hi, const uint64_t *map, size_t 
     atomic_fetch_add(&rhp_stop_generation, 1);
 
     uint32_t signalled = 0;
-    uint64_t deadline = rhp_now_ns() + 200000000ull;
+    /* A loaded machine can leave a thread unscheduled for a long time; this is only waited out then. */
+    uint64_t deadline = rhp_now_ns() + 2000000000ull;
     for (;;) {
         int added = rhp_signal_new_threads(&signalled);
         if (added < 0) {
