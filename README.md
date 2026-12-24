@@ -10,7 +10,8 @@ x86-64-v3 only (AVX2). Works natively on Linux x86-64 and Windows x86-64.
 **Not tried yet:** ARK, Factorio, or any other real game. The proof so far is a small
 test program and the C library.
 
-On Linux a hooked call costs about 0.14–0.37 µs, and a memory read adds about 2.2 µs; on Windows, as measured by its own test, about 0.09–0.27 µs ([details](#cost)).
+On Linux a hooked call that sends an event costs about 0.8 µs, and one its `--when` condition
+rejects about 0.18 µs, on a busy machine ([details](#cost), with Frida beside it).
 
 ```sh
 scripts/install.sh          # Linux: ~/.local/bin/runtime-hook and ~/.local/lib/runtime-hook/
@@ -81,10 +82,24 @@ target's memory.
 
 ## Cost
 
-Measured with `scripts/build.sh && python3 -I scripts/bench.py` against the test program, on a busy
-8-thread Linux x86-64 machine (load average about 13). Medians of 9 rounds, per call:
+Against Frida 17.32.3, the same work per call, on a busy 8-thread Linux x86-64 machine (load
+average 10 to 19). Medians of 9 alternating rounds; every run checked that no call and no event
+was lost. "Frida, tuned" filters in a native CModule and sends one message per 2,000 calls.
 
-| | ns |
+| | runtime-hook | Frida | Frida, tuned |
+|---|---|---|---|
+| hooked thread, per call, two arguments sent | 0.83 µs | 27 µs | 5.8 µs |
+| burst start to last event received, per event | 5.6 µs | 84 µs | 6.0 µs |
+| hooked thread, per call the condition rejects | 0.18 µs | 6.5 µs | 0.33 µs |
+
+`scripts/bench_frida.py` repeats it; raw samples are in `scripts/bench_frida.results.json`.
+
+A hooked thread never waits for the reader. The queue holds 4,096 events; past that, events are
+dropped and counted. In a run that called a hooked function 500,000 times as fast as it could,
+489,380 events were dropped. `scripts/bench.py` calls at that rate, so its per-call figures
+(about 0.14 to 0.37 µs) are mostly the cost of a call whose event is dropped:
+
+| `scripts/bench.py`, events mostly dropped | ns per call |
 |---|---|
 | not hooked | 2 |
 | hooked, filtered out by `--when` | 150 |
