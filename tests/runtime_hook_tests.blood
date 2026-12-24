@@ -1,0 +1,44 @@
+/// `blood test` proves the whole thing: the decoder against objdump over the system's C
+/// library, then a live hooking session against the native target (tests/e2e.sh).
+namespace tests
+
+fn sh(script: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("bash")
+    cmd.args.push("-c")
+    cmd.args.push(script.clone())
+    try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+test "the prologue decoder agrees with objdump on every instruction of the C library" {
+    provide { std.sys.Host } {
+        let lib: str = "/lib/x86_64-linux-gnu/libc.so.6"
+        let dir: str = std.r#test.TempDir.with_prefix("runtime-hook-oracle")?.keep()
+        let list: str = std.path.join(dir, "expected.txt")
+        let script: str = std.path.join(dir, "expected.awk")
+        let here: str = std.sys.Fs.read_text("expected.awk") ?? std.sys.Fs.read_text("tests/expected.awk")?
+        std.sys.write_text(script, here)?
+        let made: bool = sh("set -o pipefail; objdump -d -w --section=.text $lib | awk -f $script > $list")
+        assert made
+        let score: Score = judge(std.sys.Fs.read(lib)?.view_of(), std.sys.Fs.read_text(list)?)?
+        dbg("decoder oracle: checked=${score.checked} refused=${score.refused} wrong=${score.wrong.len()}")
+        for w in score.wrong { if w.len() > 0u64 { dbg(w.clone()) } }
+        assert score.checked > 200000u64
+        assert score.wrong.is_empty()
+        assert sh("rm -rf '$dir'")
+    }
+}
+
+test "a live process is hooked, read, rewritten and released" {
+    provide { std.sys.Host } {
+        let script: str = if std.sys.Fs.exists("e2e.sh")? { "bash e2e.sh" } else { "bash tests/e2e.sh" }
+        let passed: bool = sh("$script > /tmp/runtime-hook-e2e.log 2>&1")
+        if !passed { dbg(std.sys.Fs.read_text("/tmp/runtime-hook-e2e.log") ?? "no log") }
+        assert passed
+    }
+}

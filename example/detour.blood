@@ -1,0 +1,44 @@
+/// Using the hooking core directly: a Blood function replaces a native one inside its own
+/// process and calls the original. This is the shape of a game hook library.
+namespace detour_example
+
+pub shareable extern service Native {
+    fn rhx_set_original(addr: u64) = "rhx_set_original";
+    fn rhx_original() -> u64 = "rhx_original";
+    fn rhx_complain(why: [u8]) = "rhx_complain";
+    /// From the core: library exports cannot call through an address themselves.
+    fn rhp_call6(fn_at: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 = "rhp_call6";
+}
+
+pub extern service Thunks {
+    @c_symbol("rhx_checksum") fn checksum() -> std.ffi.CFn<u64>;
+}
+
+/// Stands in for `uint32_t packet_checksum(const uint8_t *, size_t)`: flips the low bits of the
+/// real answer, so a caller can see both the replacement and the original ran.
+@c_fn("rhx_checksum")
+pub fn rhx_checksum(data: u64, len: u64) -> u32 needs { Native } {
+    let real: u64 = Native.rhp_call6(Native.rhx_original(), data, len, 0u64, 0u64, 0u64, 0u64)
+    (real & 0xFFFF_FFFFu64).to_u32() ^ 0xFFFFu32
+}
+
+priv fn install_checksum() -> () needs { hooking.Platform, Native, Thunks } fails { hooking.HookError } {
+    let target: hooking.Resolved = hooking.resolve("packet_checksum")?
+    let page: u64 = hooking.Platform.rhp_alloc_near(target.addr)
+    // The page is the trampoline: publish it before the first call can arrive.
+    Native.rhx_set_original(page)
+    let _ = hooking.install(target.addr, Thunks.checksum().raw(), page, target.size)?
+}
+
+@export("rhx_install")
+pub fn rhx_install() -> u64 needs { hooking.Platform, Native, Thunks } {
+    try {
+        install_checksum()?
+        1u64
+    } catch {
+        hooking.HookError { why } => {
+            Native.rhx_complain(std.bytes.of_str(why).view_of())
+            2u64
+        }
+    }
+}

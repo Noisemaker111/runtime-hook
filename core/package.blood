@@ -1,0 +1,11 @@
+Package {
+    name: "hooking"
+    version: "0.1.0"
+    deps: [Dep { name: "binfmt", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["rhp_*"]
+        common: Link { c_sources: ["platform.c"] }
+        linux: Link { libs: ["dl"] }
+        windows: Link { libs: ["advapi32"] }
+    }
+}

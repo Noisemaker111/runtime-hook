@@ -1,0 +1,14 @@
+Package {
+    name: "runtime_hook"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "hooking", allow_ffi: true }
+        Dep { name: "binfmt", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["rh_*", "rhb_*", "rhp_*"]
+        common: Link { c_sources: ["host.c"] }
+        linux: Link { libs: ["pthread"] }
+        windows: Link { libs: ["advapi32"] }
+    }
+}

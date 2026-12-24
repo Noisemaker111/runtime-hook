@@ -1,0 +1,84 @@
+/// The OS primitives of `platform.c`, and safe Blood wrappers over them.
+namespace hooking
+
+pub shareable extern service Platform {
+    fn rhp_abi() -> i32 = "rhp_abi";
+    fn rhp_mem_read(addr: u64, mut out: [u8]) -> i64 = "rhp_mem_read";
+    fn rhp_mem_write(addr: u64, src: [u8]) -> i32 = "rhp_mem_write";
+    fn rhp_alloc_near(target: u64) -> u64 = "rhp_alloc_near";
+    fn rhp_code_write(addr: u64, src: [u8]) -> i32 = "rhp_code_write";
+    fn rhp_patch(addr: u64, src: [u8], ip_map: [u64]) -> i32 = "rhp_patch";
+    fn rhp_memory_map(mut out: [u8]) -> i64 = "rhp_memory_map";
+    fn rhp_file(path: [u8], mut out: [u8]) -> i64 = "rhp_file";
+    fn rhp_main_module(mut out: [u8]) -> i64 = "rhp_main_module";
+    fn rhp_dlsym(name: [u8]) -> u64 = "rhp_dlsym";
+    fn rhp_error_text(mut out: [u8]) -> i64 = "rhp_error_text";
+    fn rhp_now_ns() -> u64 = "rhp_now_ns";
+    fn rhp_tid() -> u32 = "rhp_tid";
+    fn rhp_pid() -> u32 = "rhp_pid";
+}
+
+/// Anything the hooking core refuses or fails at, with the reason in plain words.
+@derive(Eq, Show)
+pub struct HookError { pub why: str }
+
+pub fn zeroed(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(0u8) }
+    v
+}
+
+pub fn last_error() -> str needs { Platform } {
+    let buf: Vec<u8> = zeroed(512u64)
+    let n: i64 = Platform.rhp_error_text(mut buf.items.slice_mut(0u64, 512u64))
+    if n <= 0i64 { return "no detail" }
+    std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()]) ?? "unprintable error"
+}
+
+/// Up to `len` bytes at `addr`, shorter where the mapping ends; fails when none are readable.
+pub fn read_memory(addr: u64, len: u64) -> Vec<u8> needs { Platform } fails { HookError } {
+    let buf: Vec<u8> = zeroed(len)
+    if len == 0u64 { return buf }
+    let n: i64 = Platform.rhp_mem_read(addr, mut buf.items.slice_mut(0u64, len))
+    if n < 0i64 { fail HookError { why: "unreadable memory at ${hooking.x86.hex(addr)}" } }
+    while buf.len() > n.to_u64() { let _ = try { buf.pop()? } catch { std.NotFound { .. } => 0u8 } }
+    buf
+}
+
+/// The whole file at `path`. `/proc` files report their size only as they are read, so the
+/// buffer grows until one read covers it.
+pub fn read_file(path: str) -> Vec<u8> needs { Platform } fails { HookError } {
+    let name: Vec<u8> = std.bytes.of_str(path)
+    let cap: u64 = 0u64
+    loop {
+        let buf: Vec<u8> = zeroed(cap)
+        let size: i64 = Platform.rhp_file(name.view_of(), mut buf.items.slice_mut(0u64, cap))
+        if size < 0i64 { fail HookError { why: "cannot read $path: ${last_error()}" } }
+        if size.to_u64() <= cap {
+            while buf.len() > size.to_u64() { let _ = try { buf.pop()? } catch { std.NotFound { .. } => 0u8 } }
+            return buf
+        }
+        cap = size.to_u64() + 4096u64
+    }
+}
+
+/// A string the C side fills, retried once at the size it reports.
+pub fn memory_map_text() -> str needs { Platform } fails { HookError } {
+    let cap: u64 = 1u64 << 20u32
+    loop {
+        let buf: Vec<u8> = zeroed(cap)
+        let n: i64 = Platform.rhp_memory_map(mut buf.items.slice_mut(0u64, cap))
+        if n < 0i64 { fail HookError { why: "cannot read the memory map: ${last_error()}" } }
+        if n.to_u64() <= cap {
+            return try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => fail HookError { why: "memory map is not UTF-8" } }
+        }
+        cap = n.to_u64() + 65536u64
+    }
+}
+
+pub fn main_module_path() -> str needs { Platform } fails { HookError } {
+    let buf: Vec<u8> = zeroed(4096u64)
+    let n: i64 = Platform.rhp_main_module(mut buf.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 || n > 4096i64 { fail HookError { why: "cannot find the main executable: ${last_error()}" } }
+    try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => fail HookError { why: "executable path is not UTF-8" } }
+}

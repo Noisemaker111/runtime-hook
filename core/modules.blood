@@ -1,0 +1,436 @@
+/// Loaded modules and the places a hook can be aimed: symbol, RVA, absolute address or byte
+/// pattern. Nothing here guesses: a name that matches two places, or a pattern that matches
+/// other than once, is an error that lists what it found.
+namespace hooking
+
+@derive(Copy)
+pub struct Region {
+    pub start: u64
+    pub end: u64
+    pub read: bool
+    pub write: bool
+    pub exec: bool
+}
+
+pub struct Module {
+    pub path: str
+    pub name: str
+    /// Load address of the file header; RVAs count from here.
+    pub base: u64
+    pub regions: Vec<Region>
+}
+
+pub struct Symbol {
+    pub name: str
+    pub rva: u64
+    pub size: u64
+    /// True for a GNU indirect function, whose symbol is the resolver.
+    pub ifunc: bool
+    pub code: bool
+}
+
+pub struct Resolved {
+    pub addr: u64
+    /// The function's length when its symbol states one, otherwise 0.
+    pub size: u64
+    pub module: str
+    pub symbol: str
+}
+
+pub fn parse_hex(s: str) -> u64 fails { HookError } {
+    let start: u64 = if s.starts_with("0x") || s.starts_with("0X") { 2u64 } else { 0u64 }
+    if s.len() <= start || s.len() - start > 16u64 { fail HookError { why: "`$s` is not a hex number" } }
+    let v: u64 = 0u64
+    for i in start..s.len() {
+        let c: u8 = s.byte(i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10u8 } else { fail HookError { why: "`$s` is not a hex number" } }
+        v = (v << 4u32) | d.to_u64()
+    }
+    v
+}
+
+/// The file name of a path written with either separator.
+pub fn base_name(path: str) -> str {
+    let from: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1u64 }
+    }
+    path[from..path.len()].clone()
+}
+
+fn module_matches(m: Module, wanted: str) -> bool {
+    if m.path == wanted || m.name == wanted { return true }
+    // `libc.so` names `libc.so.6`; Windows names compare without case.
+    let dotted: str = "$wanted."
+    if m.name.starts_with(dotted) { return true }
+    lower(m.name) == lower(wanted)
+}
+
+fn lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses `/proc/self/maps` text (or the Windows rendering of the same shape).
+pub fn parse_modules(maps: str) -> Vec<Module> fails { HookError } {
+    let out: Vec<Module> = []
+    for line in maps.lines() {
+        let fields: Vec<str> = []
+        let at: u64 = 0u64
+        while fields.len() < 5u64 {
+            while at < line.len() && line.byte(at) == ' ' { at += 1u64 }
+            let from: u64 = at
+            while at < line.len() && line.byte(at) != ' ' { at += 1u64 }
+            if from == at { break }
+            fields.push(line[from..at].clone())
+        }
+        if fields.len() < 5u64 { continue }
+        while at < line.len() && line.byte(at) == ' ' { at += 1u64 }
+        let path: str = line[at..line.len()].clone()
+        if path.len() == 0u64 || path.byte(0u64) == '[' { continue }
+        let range: Vec<str> = fields[0].split("-")
+        if range.len() != 2u64 { fail HookError { why: "bad memory map line: $line" } }
+        let span: Region = Region {
+            start: parse_hex(range[0])?,
+            end: parse_hex(range[1])?,
+            read: fields[1].byte(0u64) == 'r',
+            write: fields[1].byte(1u64) == 'w',
+            exec: fields[1].byte(2u64) == 'x',
+        }
+        let offset: u64 = parse_hex(fields[2])?
+        let found: bool = false
+        for i in 0..out.len() {
+            if out[i].path == path {
+                out[i].regions.push(span)
+                found = true
+                break
+            }
+        }
+        if !found && offset == 0u64 {
+            let regions: Vec<Region> = [span]
+            out.push(Module { name: base_name(path), path: move path, base: span.start, regions: move regions })
+        }
+    }
+    out
+}
+
+pub fn loaded_modules() -> Vec<Module> needs { Platform } fails { HookError } {
+    parse_modules(memory_map_text()?)?
+}
+
+/// Whether `addr` lies in an executable region of `m`.
+pub fn Module.executable(m: Module, addr: u64) -> bool {
+    for r in m.regions { if r.exec && addr >= r.start && addr < r.end { return true } }
+    false
+}
+
+pub fn Module.holds(m: Module, addr: u64) -> bool {
+    for r in m.regions { if addr >= r.start && addr < r.end { return true } }
+    false
+}
+
+/// Index of the module named `wanted`, or of the main executable when `wanted` is empty.
+pub fn find_module(modules: Vec<Module>, wanted: str) -> u64 needs { Platform } fails { HookError } {
+    if wanted.len() == 0u64 {
+        let main: str = main_module_path()?
+        for i in 0..modules.len() { if modules[i].path == main { return i } }
+        fail HookError { why: "the main executable $main is not in the memory map" }
+    }
+    for i in 0..modules.len() { if module_matches(modules[i], wanted) { return i } }
+    fail HookError { why: "no loaded module matches `$wanted`" }
+}
+
+fn le16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+fn le32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+fn le64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+fn cstr_at(b: [u8], at: u64) -> str {
+    let end: u64 = at
+    while end < b.len() && b[end] != 0u8 { end += 1u64 }
+    std.text.from_utf8_slice(b[at..end]) ?? ""
+}
+
+/// Function and object symbols of an ELF64 image, from `.symtab` and `.dynsym`, keeping those
+/// whose name passes `want`.
+pub fn elf_symbols(bytes: [u8], want: str, exact: bool) -> Vec<Symbol> fails { HookError } {
+    let .Some(file) = binfmt.parse_elf64(bytes) else { fail HookError { why: "not an ELF64 file" } }
+    let first_load: u64 = std.u64.MAX
+    for p in file.phdrs {
+        if p.p_type == binfmt.PT_LOAD && p.p_vaddr < first_load { first_load = p.p_vaddr }
+    }
+    if first_load == std.u64.MAX { fail HookError { why: "ELF file has no loadable segment" } }
+    first_load = first_load & (0xFFFF_FFFF_FFFF_F000u64)
+    let out: Vec<Symbol> = []
+    let seen: Set<u64> = Set.new()
+    for s in 0..file.shdrs.len() {
+        let table: binfmt.Shdr = file.shdrs[s]
+        // SHT_SYMTAB and SHT_DYNSYM
+        if table.sh_type != 2u32 && table.sh_type != 11u32 { continue }
+        let link: u64 = table.sh_link.to_u64()
+        if link >= file.shdrs.len() { continue }
+        let strings: binfmt.Shdr = file.shdrs[link]
+        if table.sh_offset + table.sh_size > bytes.len || strings.sh_offset + strings.sh_size > bytes.len { fail HookError { why: "truncated ELF symbol table" } }
+        let names: [u8] = bytes[strings.sh_offset..(strings.sh_offset + strings.sh_size)]
+        let count: u64 = table.sh_size / 24u64
+        for i in 0..count {
+            let at: u64 = table.sh_offset + i * 24u64
+            let kind: u8 = bytes[at + 4u64] & 15u8
+            // NOTYPE (assembly labels), OBJECT, FUNC, GNU_IFUNC
+            if kind != 0u8 && kind != 1u8 && kind != 2u8 && kind != 10u8 { continue }
+            let shndx: u64 = le16(bytes, at + 6u64)
+            let value: u64 = le64(bytes, at + 8u64)
+            if shndx == 0u64 || shndx >= 0xFF00u64 || value < first_load { continue }
+            let name_at: u64 = le32(bytes, at)
+            if name_at == 0u64 || name_at >= names.len { continue }
+            let name: str = cstr_at(names, name_at)
+            let cut: u64 = name.len()
+            for k in 0..name.len() {
+                if name.byte(k) == '@' {
+                    cut = k
+                    break
+                }
+            }
+            let short: str = name[0u64..cut].clone()
+            let hit: bool = if exact { short == want } else { short.contains(want) }
+            if !hit { continue }
+            let rva: u64 = value - first_load
+            if !exact && !seen.insert(rva) { continue }
+            out.push(Symbol { name: move short, rva: rva, size: le64(bytes, at + 16u64), ifunc: kind == 10u8, code: kind != 1u8 })
+        }
+    }
+    out
+}
+
+/// The length of the function starting at `rva`, from the x64 exception directory (`.pdata`);
+/// 0 for a leaf function, which has no entry.
+pub fn pe_function_size(bytes: [u8], rva: u64) -> u64 {
+    let .Some(file) = binfmt.parse_pe(bytes) else { return 0u64 }
+    let dir: u64 = file.header.dirs_offset + 3u64 * 8u64
+    if file.header.number_of_rva_and_sizes <= 3u32 || dir + 8u64 > bytes.len { return 0u64 }
+    let table: u32 = std.bytes.load_u32_le(bytes, dir)
+    let size: u64 = le32(bytes, dir + 4u64)
+    let .Some(at) = binfmt.rva_to_offset(file, table) else { return 0u64 }
+    if table == 0u32 || at + size > bytes.len { return 0u64 }
+    // The table is sorted by start address.
+    let low: u64 = 0u64
+    let high: u64 = size / 12u64
+    while low < high {
+        let mid: u64 = (low + high) / 2u64
+        let begin: u64 = le32(bytes, at + mid * 12u64)
+        if begin == rva { return le32(bytes, at + mid * 12u64 + 4u64).saturating_sub(begin) }
+        if begin < rva { low = mid + 1u64 } else { high = mid }
+    }
+    0u64
+}
+
+/// Named exports of a PE32+ image. PDB symbols are not read.
+pub fn pe_symbols(bytes: [u8], want: str, exact: bool) -> Vec<Symbol> fails { HookError } {
+    let .Some(file) = binfmt.parse_pe(bytes) else { fail HookError { why: "not a PE file" } }
+    let out: Vec<Symbol> = []
+    if file.export_rva == 0u32 { return out }
+    let .Some(dir) = binfmt.rva_to_offset(file, file.export_rva) else { fail HookError { why: "bad PE export directory" } }
+    if dir + 40u64 > bytes.len { fail HookError { why: "truncated PE export directory" } }
+    let count: u64 = le32(bytes, dir + 24u64)
+    let .Some(functions) = binfmt.rva_to_offset(file, std.bytes.load_u32_le(bytes, dir + 28u64)) else { fail HookError { why: "bad PE export table" } }
+    let .Some(names) = binfmt.rva_to_offset(file, std.bytes.load_u32_le(bytes, dir + 32u64)) else { fail HookError { why: "bad PE export names" } }
+    let .Some(ordinals) = binfmt.rva_to_offset(file, std.bytes.load_u32_le(bytes, dir + 36u64)) else { fail HookError { why: "bad PE export ordinals" } }
+    let export_end: u64 = file.export_rva.to_u64() + file.export_size.to_u64()
+    for i in 0..count {
+        let .Some(name_off) = binfmt.rva_to_offset(file, std.bytes.load_u32_le(bytes, names + i * 4u64)) else { continue }
+        let name: str = cstr_at(bytes, name_off)
+        let hit: bool = if exact { name == want } else { name.contains(want) }
+        if !hit { continue }
+        let slot: u64 = le16(bytes, ordinals + i * 2u64)
+        let rva: u64 = le32(bytes, functions + slot * 4u64)
+        // A forwarder string lives inside the export directory: it is not code here.
+        if rva >= file.export_rva.to_u64() && rva < export_end { continue }
+        let code: bool = if binfmt.section_for_rva(file, rva.to_u32()) is .Some(sec) { binfmt.PeSection.executable(sec) } else { false }
+        let size: u64 = if code { pe_function_size(bytes, rva) } else { 0u64 }
+        out.push(Symbol { name: move name, rva: rva, size: size, ifunc: false, code: code })
+    }
+    out
+}
+
+/// Symbols of the file behind module `m`.
+pub fn module_symbols(m: Module, want: str, exact: bool) -> Vec<Symbol> needs { Platform } fails { HookError } {
+    let bytes: Vec<u8> = read_file(m.path)?
+    if bytes.len() >= 2u64 && bytes[0] == 'M' && bytes[1] == 'Z' {
+        pe_symbols(bytes.view_of(), want, exact)?
+    } else {
+        elf_symbols(bytes.view_of(), want, exact)?
+    }
+}
+
+fn resolve_in(m: Module, name: str) -> Option<Resolved> needs { Platform } fails { HookError } {
+    let found: Vec<Symbol> = module_symbols(m, name, true)?
+    if found.is_empty() { return .None }
+    let first: u64 = found[0].rva
+    let size: u64 = 0u64
+    let ifunc: bool = false
+    let places: Vec<str> = []
+    for s in found {
+        if s.rva != first { places.push(hooking.x86.hex(m.base + s.rva)) }
+        if s.size > size { size = s.size }
+        if s.ifunc { ifunc = true }
+    }
+    // Indirect functions and symbol versions: what an unversioned caller reaches is exactly
+    // what the dynamic loader answers, when that answer lies in this module.
+    if ifunc || !places.is_empty() {
+        let chosen: u64 = Platform.rhp_dlsym(std.bytes.of_str(name).view_of())
+        if chosen != 0u64 && m.holds(chosen) {
+            let at: u64 = 0u64
+            for s in found { if m.base + s.rva == chosen { at = s.size } }
+            return .Some(Resolved { addr: chosen, size: at, module: m.name.clone(), symbol: name.clone() })
+        }
+        if ifunc { fail HookError { why: "`$name` is an indirect function and dlsym cannot say which implementation runs; hook it by address" } }
+        fail HookError { why: "`$name` names ${places.len() + 1u64} places in ${m.name}: ${hooking.x86.hex(m.base + first)} ${std.text.join(places, " ")}; hook one by address" }
+    }
+    .Some(Resolved { addr: m.base + first, size: size, module: m.name.clone(), symbol: name.clone() })
+}
+
+/// The function starting exactly at `addr`: its size and name, as far as the module's file
+/// says. A size of 0 means unknown, and the hook reply says the sweep was not done.
+fn symbol_at(m: Module, addr: u64) -> (u64, str) needs { Platform } {
+    let bytes: Vec<u8> = try { read_file(m.path)? } catch { HookError { .. } => [] }
+    if bytes.len() < 2u64 { return (0u64, "") }
+    let windows: bool = bytes[0] == 'M' && bytes[1] == 'Z'
+    let all: Vec<Symbol> = try {
+        if windows { pe_symbols(bytes.view_of(), "", false)? } else { elf_symbols(bytes.view_of(), "", false)? }
+    } catch { HookError { .. } => [] }
+    let size: u64 = if windows { pe_function_size(bytes.view_of(), addr - m.base) } else { 0u64 }
+    for s in all {
+        if m.base + s.rva == addr { return (if windows { size } else { s.size }, s.name.clone()) }
+    }
+    (size, "")
+}
+
+/// Byte pattern such as `48 8b ?? e8`: -1 is a wildcard.
+pub fn parse_pattern(text: str) -> Vec<i64> fails { HookError } {
+    let out: Vec<i64> = []
+    for tok in text.split(" ") {
+        if tok.len() == 0u64 { continue }
+        if tok == "??" || tok == "?" {
+            out.push(-1i64)
+        } else {
+            if tok.len() != 2u64 { fail HookError { why: "pattern bytes are two hex digits or ??, got `$tok`" } }
+            out.push(parse_hex(tok)?.to_i64())
+        }
+    }
+    if out.len() < 4u64 { fail HookError { why: "a pattern needs at least 4 bytes" } }
+    if out[0] < 0i64 { fail HookError { why: "a pattern cannot start with a wildcard" } }
+    out
+}
+
+/// Offsets in `hay` where `pattern` matches.
+pub fn find_pattern(hay: [u8], pattern: Vec<i64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = pattern.len()
+    if hay.len < n { return out }
+    let first: u8 = pattern[0].to_u8()
+    for i in 0..(hay.len - n + 1u64) {
+        if hay[i] != first { continue }
+        let ok: bool = true
+        for k in 1..n {
+            let want: i64 = pattern[k]
+            if want >= 0i64 && hay[i + k].to_i64() != want {
+                ok = false
+                break
+            }
+        }
+        if ok { out.push(i) }
+    }
+    out
+}
+
+/// Every address in `m`'s executable regions where `pattern` matches.
+pub fn scan_module(m: Module, pattern: Vec<i64>) -> Vec<u64> needs { Platform } fails { HookError } {
+    let hits: Vec<u64> = []
+    let chunk: u64 = 1u64 << 20u32
+    let overlap: u64 = pattern.len() - 1u64
+    for r in m.regions {
+        if !r.exec || !r.read { continue }
+        let at: u64 = r.start
+        while at < r.end {
+            let want: u64 = std.num.min(chunk + overlap, r.end - at)
+            let bytes: Vec<u8> = read_memory(at, want)?
+            for off in find_pattern(bytes.view_of(), pattern) {
+                if off < chunk { hits.push(at + off) }
+            }
+            at += chunk
+        }
+    }
+    hits
+}
+
+/// Resolves a target written as `[module!]symbol`, `[module!]pattern:BYTES`, `module+0xRVA`,
+/// `+0xRVA` (main executable) or `0xADDRESS`.
+pub fn resolve(spec: str) -> Resolved needs { Platform } fails { HookError } {
+    if spec.len() == 0u64 { fail HookError { why: "empty target" } }
+    let modules: Vec<Module> = loaded_modules()?
+    let module: str = ""
+    let body: str = spec.clone()
+    let bang: Option<u64> = try { .Some(spec.find("!")?) } catch { std.NotFound { .. } => .None }
+    if bang is .Some(i) {
+        module = spec[0u64..i].clone()
+        body = spec[(i + 1u64)..spec.len()].clone()
+    }
+    if body.starts_with("pattern:") {
+        let i: u64 = find_module(modules, module)?
+        let pattern: Vec<i64> = parse_pattern(body[8u64..body.len()].clone())?
+        let hits: Vec<u64> = scan_module(modules[i], pattern)?
+        if hits.len() != 1u64 {
+            let shown: Vec<str> = []
+            for k in 0..std.num.min(hits.len(), 8u64) { shown.push(hooking.x86.hex(hits[k])) }
+            fail HookError { why: "pattern matched ${hits.len()} places in ${modules[i].name}, need exactly 1 ${std.text.join(shown, " ")}" }
+        }
+        let (size, symbol) = symbol_at(modules[i], hits[0])
+        return Resolved { addr: hits[0], size: size, module: modules[i].name.clone(), symbol: move symbol }
+    }
+    let plus: Option<u64> = try { .Some(body.find("+0x")?) } catch { std.NotFound { .. } => .None }
+    if plus is .Some(p) {
+        let named: str = if p == 0u64 { module.clone() } else { body[0u64..p].clone() }
+        let i: u64 = find_module(modules, named)?
+        let rva: u64 = parse_hex(body[(p + 1u64)..body.len()].clone())?
+        let addr: u64 = modules[i].base.wrapping_add(rva)
+        if !modules[i].holds(addr) { fail HookError { why: "RVA ${hooking.x86.hex(rva)} is outside ${modules[i].name}" } }
+        let (size, symbol) = symbol_at(modules[i], addr)
+        return Resolved { addr: addr, size: size, module: modules[i].name.clone(), symbol: move symbol }
+    }
+    if body.starts_with("0x") {
+        let addr: u64 = parse_hex(body)?
+        for i in 0..modules.len() {
+            if modules[i].holds(addr) {
+                let (size, symbol) = symbol_at(modules[i], addr)
+                return Resolved { addr: addr, size: size, module: modules[i].name.clone(), symbol: move symbol }
+            }
+        }
+        return Resolved { addr: addr, size: 0u64, module: "", symbol: "" }
+    }
+    if module.len() > 0u64 {
+        let i: u64 = find_module(modules, module)?
+        if resolve_in(modules[i], body)? is .Some(r) { return move r }
+        fail HookError { why: "no symbol `$body` in ${modules[i].name}" }
+    }
+    let main: u64 = find_module(modules, "")?
+    if resolve_in(modules[main], body)? is .Some(r) { return move r }
+    let owners: Vec<str> = []
+    let only: Vec<Resolved> = []
+    for i in 0..modules.len() {
+        if i == main || modules[i].name.contains("runtime_hook") { continue }
+        let found: Option<Resolved> = try { resolve_in(modules[i], body)? } catch { HookError { .. } => .None }
+        if move found is .Some(r) {
+            owners.push(modules[i].name.clone())
+            only.push(move r)
+        }
+    }
+    if only.len() == 1u64 {
+        return try { only.pop()? } catch { std.NotFound { .. } => fail HookError { why: "symbol vanished" } }
+    }
+    if only.is_empty() { fail HookError { why: "no symbol `$body` in any loaded module (PE files expose exports only)" } }
+    fail HookError { why: "`$body` is in several modules (${std.text.join(owners, ", ")}); write module!$body" }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "runtime_hook_cli"
+    version: "0.1.0"
+    entry: "runtime_hook_cli.main"
+    deps: [Dep { name: "hooking", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["rhc_*", "rhp_*"]
+        common: Link { c_sources: ["client.c"] }
+        windows: Link { libs: ["advapi32"] }
+    }
+}

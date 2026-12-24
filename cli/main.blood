@@ -1,0 +1,423 @@
+/// `runtime-hook`: the controller. Every answer is one JSON object per line on stdout; a
+/// refusal is `{"ok":false,"error":..}` and a nonzero exit.
+namespace runtime_hook_cli
+
+pub shareable extern service Client {
+    fn rhc_connect(pid: u32) -> u64 = "rhc_connect";
+    fn rhc_send(conn: u64, bytes: [u8]) -> i32 = "rhc_send";
+    fn rhc_next_line(conn: u64, wait_ms: i64) -> i64 = "rhc_next_line";
+    fn rhc_take_line(conn: u64, mut out: [u8]) = "rhc_take_line";
+    fn rhc_close(conn: u64) = "rhc_close";
+    fn rhc_inject(pid: u32, path: [u8], dlopen_at: u64, dlerror_at: u64, any_thread: i32) -> i32 = "rhc_inject";
+    fn rhc_self_path(mut out: [u8]) -> i64 = "rhc_self_path";
+    fn rhc_abi() -> i32 = "rhc_abi";
+}
+
+priv const USAGE: str = """
+runtime-hook: hook functions and read memory in a running native process.
+
+  inject PID [--lib PATH] [--any-thread]   load the hook library into a running process
+  lib                                      print the library path (for LD_PRELOAD)
+  ping PID [--count N]                     round-trip time of the local channel
+  hook PID TARGET [options]                install a hook
+      --name N            label it
+      --cap  [l=]EXPR     read at entry          --out [l=]EXPR     read at return
+      --ret  TYPE         read the return value  --when EXPR==VAL   only when true
+      --set  EXPR=VAL      write at entry (ret=VAL writes at return)
+      --set-out EXPR=VAL  write at return
+  events PID [--count N] [--timeout MS]    stream events
+  trace PID TARGET [hook options] [--count N] [--timeout MS]   hook, stream, unhook
+  unhook PID ID|all
+  list PID | modules PID
+  symbols PID FILTER [--module M]
+  resolve PID TARGET
+  read PID EXPR                            e.g. '@g_player->+8:f32[3]'
+  write PID EXPR=VALUE
+
+TARGET  [module!]symbol | [module!]pattern:48 89 ?? e8 | module+0xRVA | +0xRVA | 0xADDR
+EXPR    argN fargN ret retf rax.. xmm0.. @TARGET 0xADDR, then ->+OFF per pointer hop,
+        then :u8..u64 i8..i64 f32 f64 ptr bool cstr[N] str[N|argN] hex[N|argN] TYPE[N]
+        @TARGET is that symbol's address (C's &name): a global pointer needs two hops,
+        '@g_player_ptr->+0->+20:cstr'.
+"""
+
+/// What ends a run early: one line saying why.
+@derive(Eq, Show)
+pub struct Failed { pub why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Failed } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => fail Failed { why: "stdout is closed" } }
+}
+
+priv fn quoted(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"?\""
+}
+
+priv struct Args {
+    positional: Vec<str>
+    name: str
+    lib: str
+    module: str
+    ret: str
+    cap: Vec<str>
+    out: Vec<str>
+    set: Vec<str>
+    set_out: Vec<str>
+    when: Vec<str>
+    count: u64
+    timeout: i64
+    any_thread: bool
+}
+
+priv fn number(text: str, what: str) -> u64 fails { Failed } {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail Failed { why: "$what is not a number: $text" },
+        std.Overflow => fail Failed { why: "$what is too large: $text" },
+    }
+}
+
+priv fn parse_args(argv: Vec<str>) -> Args fails { Failed } {
+    let a: Args = Args { positional: [], name: "", lib: "", module: "", ret: "", cap: [], out: [], set: [], set_out: [], when: [], count: 0u64, timeout: -1i64, any_thread: false }
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let flag: str = argv[i].clone()
+        if !flag.starts_with("--") {
+            a.positional.push(move flag)
+            i += 1u64
+            continue
+        }
+        if flag == "--any-thread" {
+            a.any_thread = true
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= argv.len() { fail Failed { why: "$flag needs a value" } }
+        let v: str = argv[i + 1u64].clone()
+        if flag == "--name" { a.name = move v }
+        else if flag == "--lib" { a.lib = move v }
+        else if flag == "--module" { a.module = move v }
+        else if flag == "--ret" { a.ret = move v }
+        else if flag == "--cap" { a.cap.push(move v) }
+        else if flag == "--out" { a.out.push(move v) }
+        else if flag == "--set" { a.set.push(move v) }
+        else if flag == "--set-out" { a.set_out.push(move v) }
+        else if flag == "--when" { a.when.push(move v) }
+        else if flag == "--count" { a.count = number(v, "--count")? }
+        else if flag == "--timeout" { a.timeout = number(v, "--timeout")?.to_i64() }
+        else { fail Failed { why: "unknown option $flag" } }
+        i += 2u64
+    }
+    a
+}
+
+priv fn put_list(mut out: std.bytes.Bytes, key: str, items: Vec<str>) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn command(cmd: str, key: str, value: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"cmd\":")
+    std.json.push_str(mut out, cmd)
+    if key.len() > 0u64 {
+        out.push_byte(',')
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        std.json.push_str(mut out, value)
+    }
+    out
+}
+
+priv fn connect(pid: u64) -> u64 needs { Client, hooking.Platform } fails { Failed } {
+    let conn: u64 = Client.rhc_connect(pid.to_u32())
+    if conn == 0u64 { fail Failed { why: hooking.last_error() } }
+    conn
+}
+
+priv fn send_command(conn: u64, move body: std.bytes.Bytes) -> () needs { Client, hooking.Platform } fails { Failed } {
+    let line: std.bytes.Bytes = body
+    line.push_str("}\n")
+    if Client.rhc_send(conn, line.view_of()) != 0i32 { fail Failed { why: hooking.last_error() } }
+}
+
+/// The next line, or `.None` when `wait_ms` passed first.
+priv fn receive(conn: u64, wait_ms: i64) -> Option<str> needs { Client } fails { Failed } {
+    let n: i64 = Client.rhc_next_line(conn, wait_ms)
+    if n == -1i64 { return .None }
+    if n < 0i64 { fail Failed { why: "the target closed the connection (did it exit or crash?)" } }
+    let buf: Vec<u8> = hooking.zeroed(n.to_u64())
+    Client.rhc_take_line(conn, mut buf.items.slice_mut(0u64, n.to_u64()))
+    .Some(try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => fail Failed { why: "the reply is not UTF-8" } })
+}
+
+priv fn refused(line: str) -> bool { line.starts_with("{\"ok\":false") }
+
+priv fn exchange(conn: u64, move body: std.bytes.Bytes) -> str needs { Client, hooking.Platform } fails { Failed } {
+    send_command(conn, move body)?
+    let .Some(line) = receive(conn, 60000i64)? else { fail Failed { why: "no reply within 60 s" } }
+    line.clone()
+}
+
+/// One request, one printed reply; the exit status follows `ok`.
+priv fn one(pid: u64, move body: std.bytes.Bytes) -> u8 needs { Client, hooking.Platform, std.sys.Stdio } fails { Failed } {
+    let conn: u64 = connect(pid)?
+    let line: str = exchange(conn, move body)?
+    Client.rhc_close(conn)
+    say(line)?
+    if refused(line) { 1u8 } else { 0u8 }
+}
+
+priv fn hook_body(target: str, a: Args) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = command("hook", "target", target)
+    body.push_str(",\"name\":")
+    std.json.push_str(mut body, a.name)
+    let outs: Vec<str> = []
+    if a.ret.len() > 0u64 {
+        // Floating results come back in xmm0, everything else in rax.
+        let from: str = if a.ret.starts_with("f32") || a.ret.starts_with("f64") { "retf" } else { "ret" }
+        outs.push("ret=$from:${a.ret}")
+    }
+    for i in 0..a.out.len() { outs.push(a.out[i].clone()) }
+    put_list(mut body, "cap", a.cap)
+    put_list(mut body, "out", outs)
+    put_list(mut body, "set", a.set)
+    put_list(mut body, "set_out", a.set_out)
+    put_list(mut body, "when", a.when)
+    body
+}
+
+/// Appends how long the event took from the hooked thread to here.
+priv fn with_lag(line: str, now: u64) -> str {
+    let at: u64 = try { line.find("\"ts_ns\":")? } catch { std.NotFound { .. } => return line.clone() }
+    let ts: u64 = 0u64
+    let i: u64 = at + 8u64
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+        ts = ts * 10u64 + (line.byte(i) - '0').to_u64()
+        i += 1u64
+    }
+    let us: u64 = now.saturating_sub(ts) / 1000u64
+    "${line[0u64..(line.len() - 1u64)]},\"lag_us\":$us}"
+}
+
+/// Prints events until `count` of them (0: no limit) or `timeout` ms (-1: none). With `only`,
+/// every event is still printed but only that hook's count.
+priv fn stream(pid: u64, count: u64, timeout: i64, only: str) -> u8 needs { Client, hooking.Platform, std.sys.Stdio } fails { Failed } {
+    let conn: u64 = connect(pid)?
+    let ack: str = exchange(conn, command("events", "", ""))?
+    if refused(ack) {
+        say(ack)?
+        return 1u8
+    }
+    let deadline: u64 = if timeout < 0i64 { 0u64 } else { hooking.Platform.rhp_now_ns() + timeout.to_u64() * 1000000u64 }
+    let seen: u64 = 0u64
+    while count == 0u64 || seen < count {
+        let wait: i64 = if timeout < 0i64 { -1i64 } else { (deadline.saturating_sub(hooking.Platform.rhp_now_ns()) / 1000000u64).to_i64() }
+        let .Some(line) = receive(conn, wait)? else { break }
+        say(with_lag(line, hooking.Platform.rhp_now_ns()))?
+        let wanted: str = "\"hook\":$only,"
+        if !line.starts_with("{\"ev\":\"dropped\"") && (only.len() == 0u64 || line.contains(wanted)) { seen += 1u64 }
+    }
+    Client.rhc_close(conn)
+    if count > 0u64 && seen < count {
+        say("{\"ok\":false,\"error\":\"timed out with $seen of $count events\"}")?
+        return 1u8
+    }
+    0u8
+}
+
+priv fn trace(pid: u64, target: str, a: Args) -> u8 needs { Client, hooking.Platform, std.sys.Stdio } fails { Failed } {
+    let conn: u64 = connect(pid)?
+    let body: std.bytes.Bytes = hook_body(target, a)
+    // The library removes it if this process dies before it can.
+    body.push_str(",\"scope\":\"connection\"")
+    let reply: str = exchange(conn, move body)?
+    say(reply)?
+    if refused(reply) { return 1u8 }
+    let number_of_hook: u64 = try { std.json.Cursor.new(std.bytes.of_str(reply).view_of()).field("id")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail Failed { why: "hook reply without an id" },
+    }
+    let id: str = "$number_of_hook"
+    let status: u8 = stream(pid, if a.count == 0u64 { 1u64 } else { a.count }, if a.timeout < 0i64 { 10000i64 } else { a.timeout }, id)?
+    let done: str = exchange(conn, command("unhook", "id", id))?
+    Client.rhc_close(conn)
+    say(done)?
+    if refused(done) { 1u8 } else { status }
+}
+
+priv fn self_dir() -> str needs { Client } fails { Failed } {
+    let buf: Vec<u8> = hooking.zeroed(4096u64)
+    let n: i64 = Client.rhc_self_path(mut buf.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 { fail Failed { why: "cannot find this executable" } }
+    let path: str = try { std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])? } catch { std.Malformed { .. } => fail Failed { why: "executable path is not UTF-8" } }
+    let cut: u64 = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { cut = i } }
+    path[0u64..cut].clone()
+}
+
+/// `--lib`, else the library beside this binary, else the installed copy in `../lib`.
+priv fn library_path(explicit: str) -> str needs { Client, hooking.Platform } fails { Failed } {
+    let windows: bool = Client.rhc_abi() == 1i32
+    let dir: str = self_dir()?
+    let places: Vec<str> = if explicit.len() > 0u64 {
+        [explicit.clone()]
+    } else if windows {
+        ["$dir\\runtime_hook.dll"]
+    } else {
+        ["$dir/libruntime_hook.so", "$dir/../lib/runtime-hook/libruntime_hook.so"]
+    }
+    for i in 0..places.len() {
+        let found: bool = try {
+            let _ = hooking.read_file(places[i])?
+            true
+        } catch { hooking.HookError { .. } => false }
+        if found {
+            let full: bool = places[i].starts_with("/") || places[i].contains(":")
+            if !full { fail Failed { why: "--lib needs an absolute path: the target resolves it, not this shell" } }
+            return places[i].clone()
+        }
+    }
+    fail Failed { why: "hook library not found at ${std.text.join(places, " or ")}" }
+}
+
+priv fn target_modules(pid: u64) -> Vec<hooking.Module> needs { hooking.Platform } fails { Failed } {
+    try {
+        let bytes: Vec<u8> = hooking.read_file("/proc/$pid/maps")?
+        let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => fail Failed { why: "memory map is not UTF-8" } }
+        hooking.parse_modules(text)?
+    } catch {
+        hooking.HookError { why } => fail Failed { why: why.clone() },
+        Failed { why } => fail Failed { why: why.clone() },
+    }
+}
+
+/// The address of `name` inside the target's own C library.
+priv fn target_symbol(pid: u64, modules: Vec<hooking.Module>, name: str) -> u64 needs { hooking.Platform } fails { Failed } {
+    for i in 0..modules.len() {
+        let lib: str = modules[i].name.clone()
+        if !(lib.starts_with("libc.so") || lib.starts_with("libc-") || lib.starts_with("libdl") || lib.starts_with("ld-musl")) { continue }
+        let found: Vec<hooking.Symbol> = try {
+            // Read through the target's own root, so containers resolve their own libc.
+            let bytes: Vec<u8> = hooking.read_file("/proc/$pid/root${modules[i].path}")?
+            hooking.elf_symbols(bytes.view_of(), name, true)?
+        } catch { hooking.HookError { why } => fail Failed { why: why.clone() } }
+        if !found.is_empty() { return modules[i].base + found[0].rva }
+    }
+    fail Failed { why: "pid $pid has no C library exporting $name (statically linked?)" }
+}
+
+priv fn inject(pid: u64, a: Args) -> u8 needs { Client, hooking.Platform, std.sys.Stdio } fails { Failed } {
+    let lib: str = library_path(a.lib)?
+    let dlopen_at: u64 = 0u64
+    let dlerror_at: u64 = 0u64
+    if Client.rhc_abi() == 0i32 {
+        let modules: Vec<hooking.Module> = target_modules(pid)?
+        let file: str = hooking.base_name(lib)
+        for i in 0..modules.len() {
+            if modules[i].name == file {
+                return one(pid, command("ping", "", ""))?
+            }
+        }
+        dlopen_at = target_symbol(pid, modules, "dlopen")?
+        dlerror_at = target_symbol(pid, modules, "dlerror")?
+    }
+    let any: i32 = if a.any_thread { 1i32 } else { 0i32 }
+    if Client.rhc_inject(pid.to_u32(), std.bytes.of_str(lib).view_of(), dlopen_at, dlerror_at, any) != 0i32 {
+        fail Failed { why: hooking.last_error() }
+    }
+    // Loaded is not enough: the channel has to answer. (Windows starts it just after load.)
+    let waited: u64 = hooking.Platform.rhp_now_ns() + 3000000000u64
+    let conn: u64 = Client.rhc_connect(pid.to_u32())
+    while conn == 0u64 && Client.rhc_abi() == 1i32 && hooking.Platform.rhp_now_ns() < waited { conn = Client.rhc_connect(pid.to_u32()) }
+    if conn == 0u64 { fail Failed { why: "library loaded but its channel does not answer (see the target's stderr): ${hooking.last_error()}" } }
+    let reply: str = exchange(conn, command("ping", "", ""))?
+    Client.rhc_close(conn)
+    say("{\"ok\":true,\"injected\":$pid,\"library\":${quoted(lib)}}")?
+    if refused(reply) { 1u8 } else { 0u8 }
+}
+
+priv fn ping(pid: u64, count: u64) -> u8 needs { Client, hooking.Platform, std.sys.Stdio } fails { Failed } {
+    let conn: u64 = connect(pid)?
+    let times: Vec<u64> = []
+    let last: str = ""
+    for _ in 0..(if count == 0u64 { 1u64 } else { count }) {
+        let start: u64 = hooking.Platform.rhp_now_ns()
+        last = exchange(conn, command("ping", "", ""))?
+        times.push(hooking.Platform.rhp_now_ns() - start)
+    }
+    Client.rhc_close(conn)
+    if refused(last) {
+        say(last)?
+        return 1u8
+    }
+    times.sort()
+    let n: u64 = times.len()
+    say("{\"ok\":true,\"pid\":$pid,\"round_trips\":$n,\"median_us\":${times[n / 2u64] / 1000u64},\"p99_us\":${times[(n * 99u64) / 100u64] / 1000u64},\"max_us\":${times[n - 1u64] / 1000u64}}")?
+    0u8
+}
+
+priv fn need(a: Args, n: u64, what: str) -> () fails { Failed } {
+    if a.positional.len() != n { fail Failed { why: "usage: runtime-hook $what" } }
+}
+
+priv fn run(argv: Vec<str>) -> u8 needs { Client, hooking.Platform, std.sys.Stdio } fails { Failed } {
+    if argv.is_empty() || argv[0] == "--help" || argv[0] == "help" {
+        say(USAGE)?
+        return if argv.is_empty() { 2u8 } else { 0u8 }
+    }
+    let a: Args = parse_args(argv)?
+    if a.positional.is_empty() { fail Failed { why: "no command; see runtime-hook --help" } }
+    let cmd: str = a.positional[0].clone()
+    if cmd == "lib" {
+        say(library_path(a.lib)?)?
+        return 0u8
+    }
+    if a.positional.len() < 2u64 { fail Failed { why: "$cmd needs a PID; see runtime-hook --help" } }
+    let pid: u64 = number(a.positional[1], "PID")?
+    if pid == 0u64 || pid > 0xFFFF_FFFFu64 { fail Failed { why: "bad PID" } }
+    if cmd == "inject" {
+        need(a, 2u64, "inject PID")?
+        return inject(pid, a)?
+    }
+    if cmd == "ping" { return ping(pid, a.count)? }
+    if cmd == "events" {
+        need(a, 2u64, "events PID [--count N] [--timeout MS]")?
+        return stream(pid, a.count, a.timeout, "")?
+    }
+    if cmd == "list" || cmd == "modules" { return one(pid, command(cmd, "", ""))? }
+    need(a, 3u64, "$cmd PID ARGUMENT (see --help)")?
+    let arg: str = a.positional[2].clone()
+    if cmd == "hook" { return one(pid, hook_body(arg, a))? }
+    if cmd == "trace" { return trace(pid, arg, a)? }
+    if cmd == "unhook" { return one(pid, command("unhook", "id", arg))? }
+    if cmd == "resolve" { return one(pid, command("resolve", "target", arg))? }
+    if cmd == "read" || cmd == "write" { return one(pid, command(cmd, "expr", arg))? }
+    if cmd == "symbols" {
+        let body: std.bytes.Bytes = command("symbols", "filter", arg)
+        body.push_str(",\"module\":")
+        std.json.push_str(mut body, a.module)
+        return one(pid, body)?
+    }
+    fail Failed { why: "unknown command $cmd; see runtime-hook --help" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Client, hooking.Platform } {
+        try { run(std.os.args())? } catch {
+            Failed { why } => {
+                try { say("{\"ok\":false,\"error\":${quoted(why)}}")? } catch { Failed { .. } => std.sys.Stdio.eprintln(why) }
+                1u8
+            }
+        }
+    }
+}

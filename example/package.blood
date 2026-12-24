@@ -1,0 +1,9 @@
+Package {
+    name: "detour_example"
+    version: "0.1.0"
+    deps: [Dep { name: "hooking", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["rhx_*", "rhp_*"]
+        common: Link { c_sources: ["example.c"] }
+    }
+}

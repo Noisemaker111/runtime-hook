@@ -1,0 +1,40 @@
+/// Checks the prologue decoder against objdump. `addresses` holds one line per instruction
+/// objdump printed: address, length, 1 if RIP-relative, and a direct branch target or 0.
+namespace tests
+
+pub struct Score {
+    pub checked: u64
+    pub refused: u64
+    pub wrong: Vec<str>
+}
+
+pub fn judge(elf: [u8], expected: str) -> Score fails { hooking.HookError } {
+    let .Some(file) = binfmt.parse_elf64(elf) else { fail hooking.HookError { why: "not an ELF file" } }
+    let .Some(index) = binfmt.find_section(elf, file, ".text") else { fail hooking.HookError { why: "no .text" } }
+    let text: binfmt.Shdr = file.shdrs[index]
+    let code: [u8] = elf[text.sh_offset..(text.sh_offset + text.sh_size)]
+    let score: Score = Score { checked: 0u64, refused: 0u64, wrong: [] }
+    for line in expected.lines() {
+        let f: Vec<str> = line.split(" ")
+        if f.len() != 4u64 { continue }
+        let addr: u64 = hooking.parse_hex(f[0])?
+        if addr < text.sh_addr || addr >= text.sh_addr + text.sh_size { continue }
+        let len: u64 = try { std.num.parse_u64(f[1])? } catch {
+            std.Malformed { .. } => fail hooking.HookError { why: "bad oracle line $line" },
+            std.Overflow => fail hooking.HookError { why: "bad oracle line $line" },
+        }
+        let target: u64 = hooking.parse_hex(f[3])?
+        let insn: Option<hooking.x86.Insn> = try { .Some(hooking.x86.decode(code, addr - text.sh_addr, addr)?) } catch { hooking.x86.Refused { .. } => .None }
+        let .Some(got) = insn else {
+            score.refused += 1u64
+            continue
+        }
+        score.checked += 1u64
+        let branch: bool = got.flow == hooking.x86.Flow.Call || got.flow == hooking.x86.Flow.Jmp || got.flow == hooking.x86.Flow.Jcc
+        if got.len != len || (got.disp_at != 0u64) != (f[2] == "1") || (branch && got.target != target) || (!branch && target != 0u64) {
+            if score.wrong.len() < 20u64 { score.wrong.push("$line -> len=${got.len} rip=${got.disp_at != 0u64} target=${hooking.x86.hex(got.target)}") }
+            else { score.wrong.push("") }
+        }
+    }
+    score
+}

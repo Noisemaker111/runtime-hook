@@ -1,0 +1,88 @@
+namespace hooking.x86
+
+priv const AT: u64 = 0x40_1000u64
+priv const PAGE: u64 = 0x50_0000u64
+priv const DETOUR: u64 = 0x50_0800u64
+
+fn padded(head: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..head.len() { v.push(head[i]) }
+    while v.len() < 64u64 { v.push(0x90u8) }
+    v
+}
+
+fn refusal(code: [u8], size: u64) -> str {
+    try {
+        let _ = plan(code, AT, PAGE, DETOUR, size)?
+        "planned"
+    } catch { Refused { why } => why.clone() }
+}
+
+test "a standard prologue is patched with a near jmp and jumps back past it" {
+    // push rbp; mov rbp,rsp; sub rsp,0x20
+    let code = padded([0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8])
+    let p = plan(code.view_of(), AT, PAGE, DETOUR, 0u64)?
+    assert p.form == "near"
+    assert p.patch_at == AT
+    assert p.patch.len() == 8u64
+    assert p.patch[0] == 0xE9u8 && p.patch[5] == 0xCCu8
+    assert p.original.len() == 8u64
+    // the eight original bytes, then a rel32 jmp back to AT+8
+    assert p.page[0] == 0x55u8 && p.page[7] == 0x20u8 && p.page[8] == 0xE9u8
+    let rel: u32 = std.bytes.load_u32_le(p.page.view_of(), 9u64)
+    assert PAGE.wrapping_add(13u64).wrapping_add(sext32(rel)) == AT + 8u64
+    assert p.install_map.len() == 4u64 && p.remove_map.len() == 6u64
+}
+
+test "endbr64 stays in place and the patch goes after it" {
+    let code = padded([0xF3u8, 0x0Fu8, 0x1Eu8, 0xFAu8, 0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x31u8, 0xC0u8])
+    let p = plan(code.view_of(), AT, PAGE, DETOUR, 0u64)?
+    assert p.patch_at == AT + 4u64
+    assert p.original[0] == 0x55u8
+}
+
+test "a RIP-relative load keeps pointing at the same address from the trampoline" {
+    // mov eax,[rip+0x1000]
+    let code = padded([0x8Bu8, 0x05u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8])
+    let p = plan(code.view_of(), AT, PAGE, DETOUR, 0u64)?
+    let moved: u32 = std.bytes.load_u32_le(p.page.view_of(), 2u64)
+    assert PAGE.wrapping_add(6u64).wrapping_add(sext32(moved)) == AT + 6u64 + 0x1000u64
+}
+
+test "a short conditional is re-encoded to the same destination" {
+    // test edi,edi; je +0x40
+    let code = padded([0x85u8, 0xFFu8, 0x74u8, 0x40u8, 0x31u8, 0xC0u8])
+    let je = decode(code.view_of(), 2u64, AT + 2u64)?
+    assert je.flow == Flow.Jcc && je.target == AT + 0x44u64
+    let p = plan(code.view_of(), AT, PAGE, DETOUR, 0u64)?
+    assert p.page[2] == 0x0Fu8 && p.page[3] == 0x84u8
+    let rel: u32 = std.bytes.load_u32_le(p.page.view_of(), 4u64)
+    assert PAGE.wrapping_add(8u64).wrapping_add(sext32(rel)) == AT + 0x44u64
+}
+
+test "a far page gets the absolute 14-byte form" {
+    let code = padded([0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x81u8, 0xECu8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x41u8, 0x57u8, 0x41u8, 0x56u8, 0x53u8])
+    let p = plan(code.view_of(), AT, 0x7F00_0000_0000u64, 0x7F00_0000_0800u64, 0u64)?
+    assert p.form == "abs"
+    assert p.patch.len() >= 14u64 && p.patch[0] == 0xFFu8 && p.patch[1] == 0x25u8
+    assert std.bytes.load_u64_le(p.patch.view_of(), 6u64) == 0x7F00_0000_0800u64
+}
+
+test "unsafe prologues are refused, never half patched" {
+    let tiny: [u8] = [0x31u8, 0xC0u8, 0xC3u8, 0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x90u8]
+    assert refusal(tiny, 0u64).contains("too short")
+    // push rbx; call rax; ... the call would return into the patch
+    let early = padded([0x53u8, 0xFFu8, 0xD0u8, 0x48u8, 0x89u8, 0xC3u8])
+    assert refusal(early.view_of(), 0u64).contains("return into them")
+    // mov eax,edi; dec eax; jne back to offset 2: a loop head inside the patch
+    let looped = padded([0x89u8, 0xF8u8, 0xFFu8, 0xC8u8, 0x75u8, 0xFCu8, 0xC3u8])
+    assert refusal(looped.view_of(), 7u64).contains("branches into")
+    let jrcxz = padded([0xE3u8, 0x10u8])
+    assert refusal(jrcxz.view_of(), 0u64).contains("loop/jrcxz")
+}
+
+test "int3 padding after a short return is room for the patch" {
+    let code: [u8] = [0x31u8, 0xC0u8, 0xC3u8, 0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8]
+    let p = plan(code, AT, PAGE, DETOUR, 3u64)?
+    assert p.patch.len() == 5u64
+}

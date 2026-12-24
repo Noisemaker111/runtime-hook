@@ -1,0 +1,587 @@
+/// Capture programs. A hook's expressions are compiled once into a flat byte program; the
+/// hooked thread then walks those bytes, copying raw values into a record without allocating.
+namespace runtime_hook
+
+priv const KIND_CAP: u8 = 0
+priv const KIND_SET: u8 = 1
+priv const KIND_WHEN: u8 = 2
+
+pub const PHASE_ENTER: u8 = 0
+pub const PHASE_LEAVE: u8 = 1
+
+// Where an expression starts. `ENTRY` marks the frame saved at entry, for arguments read at return.
+priv const BASE_GPR: u8 = 0
+priv const BASE_XMM: u8 = 1
+priv const BASE_STACK: u8 = 2
+priv const BASE_ADDR: u8 = 3
+priv const BASE_ENTRY: u8 = 8
+
+pub const TY_U8: u8 = 0
+pub const TY_U16: u8 = 1
+pub const TY_U32: u8 = 2
+pub const TY_U64: u8 = 3
+pub const TY_I8: u8 = 4
+pub const TY_I16: u8 = 5
+pub const TY_I32: u8 = 6
+pub const TY_I64: u8 = 7
+pub const TY_F32: u8 = 8
+pub const TY_F64: u8 = 9
+pub const TY_PTR: u8 = 10
+pub const TY_BOOL: u8 = 11
+pub const TY_CSTR: u8 = 12
+pub const TY_STR: u8 = 13
+pub const TY_HEX: u8 = 14
+
+priv const CMP_EQ: u8 = 0
+priv const CMP_NE: u8 = 1
+priv const CMP_LT: u8 = 2
+priv const CMP_LE: u8 = 3
+priv const CMP_GT: u8 = 4
+priv const CMP_GE: u8 = 5
+
+priv const DYN_NONE: u8 = 0
+priv const DYN_GPR: u8 = 1
+priv const DYN_STACK: u8 = 2
+
+pub const STATUS_OK: u8 = 0
+pub const STATUS_UNREADABLE: u8 = 1
+pub const STATUS_TRUNCATED: u8 = 2
+pub const STATUS_WRITE_FAILED: u8 = 3
+
+/// Most bytes one string or buffer capture returns; longer ones are marked truncated.
+pub const BYTES_MAX: u64 = 2048
+priv const CSTR_DEFAULT: u64 = 256
+priv const OP_HEAD: u64 = 42
+priv const FRAME_GPR: u64 = 512
+
+pub fn type_size(ty: u8) -> u64 {
+    if ty == TY_U16 || ty == TY_I16 { return 2u64 }
+    if ty == TY_U32 || ty == TY_I32 || ty == TY_F32 { return 4u64 }
+    if ty == TY_U64 || ty == TY_I64 || ty == TY_F64 || ty == TY_PTR { return 8u64 }
+    1u64
+}
+
+pub struct Op {
+    pub kind: u8
+    pub phase: u8
+    pub base: u8
+    pub reg: u8
+    /// Stack offset or absolute address.
+    pub imm: u64
+    pub offs: Vec<u64>
+    pub ty: u8
+    /// Array elements, or the byte limit of a string or buffer.
+    pub count: u64
+    pub dyn: u8
+    /// Register number or stack offset holding a dynamic length.
+    pub dyn_at: u64
+    pub cmp: u8
+    pub lit: u64
+    pub label: str
+}
+
+priv fn gpr_index(name: str) -> Option<u8> {
+    let names: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+    for i in 0..16u64 { if names[i] == name { return .Some(i.to_u8()) } }
+    .None
+}
+
+priv fn number_after(s: str, prefix: str) -> Option<u64> {
+    if !s.starts_with(prefix) || s.len() == prefix.len() { return .None }
+    try { .Some(std.num.parse_u64(s[prefix.len()..s.len()].clone())?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+}
+
+/// Where integer argument `n` lives on entry: (base, register, stack offset).
+priv fn argument(abi: i32, n: u64) -> (u8, u8, u64) {
+    if abi == 0i32 {
+        let regs: [u8; 6] = [7u8, 6u8, 2u8, 1u8, 8u8, 9u8]
+        if n < 6u64 { (BASE_GPR, regs[n], 0u64) } else { (BASE_STACK, 0u8, 8u64 + (n - 6u64) * 8u64) }
+    } else {
+        let regs: [u8; 4] = [1u8, 2u8, 8u8, 9u8]
+        if n < 4u64 { (BASE_GPR, regs[n], 0u64) } else { (BASE_STACK, 0u8, 40u64 + (n - 4u64) * 8u64) }
+    }
+}
+
+priv fn scalar_type(name: str) -> Option<u8> {
+    let names: [str; 12] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "ptr", "bool"]
+    for i in 0..12u64 { if names[i] == name { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// `u32`, `f32[16]`, `cstr`, `cstr[64]`, `str[arg2]`, `hex[32]`: (type, count, dynamic length).
+priv fn parse_type(text: str) -> Option<(u8, u64, str)> {
+    let open: u64 = try { text.find("[")? } catch { std.NotFound { .. } => text.len() }
+    let head: str = text[0u64..open].clone()
+    let inner: str = ""
+    if open < text.len() {
+        if !text.ends_with("]") || text.len() < open + 3u64 { return .None }
+        inner = text[(open + 1u64)..(text.len() - 1u64)].clone()
+    }
+    let ty: u8 = if head == "cstr" { TY_CSTR } else if head == "str" { TY_STR } else if head == "hex" { TY_HEX } else { scalar_type(head)? }
+    let count: u64 = 0u64
+    let dynamic: str = ""
+    if inner.len() == 0u64 {
+        if ty == TY_STR || ty == TY_HEX { return .None }
+        count = if ty == TY_CSTR { CSTR_DEFAULT } else { 1u64 }
+    } else if number_after(inner, "") is .Some(n) {
+        count = n
+    } else if ty == TY_STR || ty == TY_HEX {
+        dynamic = move inner
+    } else {
+        return .None
+    }
+    .Some((ty, count, move dynamic))
+}
+
+priv fn parse_offset(text: str) -> u64 fails { hooking.HookError } {
+    let negative: bool = text.starts_with("-")
+    let body: str = if negative || text.starts_with("+") { text[1u64..text.len()].clone() } else { text.clone() }
+    let v: u64 = if body.starts_with("0x") {
+        hooking.parse_hex(body)?
+    } else {
+        try { std.num.parse_u64(body)? } catch {
+            std.Malformed { .. } => fail hooking.HookError { why: "bad offset `$text`" },
+            std.Overflow => fail hooking.HookError { why: "offset `$text` overflows" },
+        }
+    }
+    if negative { 0u64.wrapping_sub(v) } else { v }
+}
+
+/// Splits `base->+8->+0:f32[3]` and fills everything but kind, label and literal.
+pub fn compile_expr(text: str, abi: i32, phase: u8) -> Op needs { hooking.Platform } fails { hooking.HookError } {
+    let body: str = text.clone()
+    let type_text: str = ""
+    // The type is what follows the last single ':'; `::` belongs to a C++ name.
+    let i: u64 = body.len()
+    while i > 1u64 {
+        i -= 1u64
+        if body.byte(i) == ':' && body.byte(i - 1u64) != ':' {
+            let tail: str = body[(i + 1u64)..body.len()].clone()
+            if parse_type(tail) is .Some(_) {
+                type_text = move tail
+                body = body[0u64..i].clone()
+            }
+            break
+        }
+    }
+    let parts: Vec<str> = body.split("->")
+    if parts.is_empty() || parts[0].len() == 0u64 { fail hooking.HookError { why: "empty expression `$text`" } }
+    let head: str = parts[0].trim()
+    let offs: Vec<u64> = []
+    for k in 1..parts.len() { offs.push(parse_offset(parts[k].trim())?) }
+
+    let base: u8 = BASE_GPR
+    let reg: u8 = 0u8
+    let imm: u64 = 0u64
+    let from_entry: bool = false
+    if number_after(head, "arg") is .Some(n) {
+        if n > 63u64 { fail hooking.HookError { why: "argument index out of range in `$text`" } }
+        let (b, r, at) = argument(abi, n)
+        base = b
+        reg = r
+        imm = at
+        from_entry = true
+    } else if number_after(head, "farg") is .Some(n) {
+        let limit: u64 = if abi == 0i32 { 8u64 } else { 4u64 }
+        if n >= limit { fail hooking.HookError { why: "float argument index out of range in `$text`" } }
+        base = BASE_XMM
+        reg = n.to_u8()
+        from_entry = true
+    } else if head == "ret" || head == "retf" {
+        if phase != PHASE_LEAVE { fail hooking.HookError { why: "`$head` only exists at return" } }
+        base = if head == "ret" { BASE_GPR } else { BASE_XMM }
+    } else if number_after(head, "xmm") is .Some(n) {
+        if n > 15u64 { fail hooking.HookError { why: "no register `$head`" } }
+        base = BASE_XMM
+        reg = n.to_u8()
+    } else if gpr_index(head) is .Some(r) {
+        reg = r
+    } else if head.starts_with("@") {
+        base = BASE_ADDR
+        imm = hooking.resolve(head[1u64..head.len()].clone())?.addr
+    } else if head.starts_with("0x") {
+        base = BASE_ADDR
+        imm = hooking.parse_hex(head)?
+    } else {
+        fail hooking.HookError { why: "`$head` is not argN, fargN, ret, retf, a register, @symbol or 0xADDRESS (in `$text`)" }
+    }
+    if from_entry && phase == PHASE_LEAVE { base = base | BASE_ENTRY }
+
+    let ty: u8 = TY_U64
+    let count: u64 = 1u64
+    let dynamic: str = ""
+    if type_text.len() > 0u64 {
+        let .Some((t, c, d)) = parse_type(type_text) else { fail hooking.HookError { why: "bad type in `$text`" } }
+        ty = t
+        count = c
+        dynamic = d.clone()
+    } else if (base & 7u8) == BASE_XMM && offs.is_empty() {
+        fail hooking.HookError { why: "say which type the float register holds, e.g. `$text:f32` or `:f64`" }
+    }
+    let dyn: u8 = DYN_NONE
+    let dyn_at: u64 = 0u64
+    if dynamic.len() > 0u64 {
+        if number_after(dynamic, "arg") is .Some(n) {
+            let (b, r, at) = argument(abi, n)
+            dyn = if b == BASE_GPR { DYN_GPR } else { DYN_STACK }
+            dyn_at = if b == BASE_GPR { r.to_u64() } else { at }
+            if phase == PHASE_LEAVE { dyn = dyn | BASE_ENTRY }
+        } else if dynamic == "ret" && phase == PHASE_LEAVE {
+            dyn = DYN_GPR
+        } else if gpr_index(dynamic) is .Some(r) {
+            dyn = DYN_GPR
+            dyn_at = r.to_u64()
+        } else {
+            fail hooking.HookError { why: "a length is a number, argN, a register or (at return) ret, not `$dynamic`" }
+        }
+        count = BYTES_MAX
+    }
+    if count == 0u64 || count.saturating_mul(type_size(ty)) > BYTES_MAX {
+        fail hooking.HookError { why: "`$text` asks for more than $BYTES_MAX bytes or none" }
+    }
+    if (base & 7u8) == BASE_XMM && offs.is_empty() && count * type_size(ty) > 32u64 {
+        fail hooking.HookError { why: "a vector register holds 32 bytes; `$text` asks for more" }
+    }
+    Op { kind: KIND_CAP, phase: phase, base: base, reg: reg, imm: imm, offs: move offs, ty: ty, count: count, dyn: dyn, dyn_at: dyn_at, cmp: CMP_EQ, lit: 0u64, label: text.clone() }
+}
+
+/// An integer or float literal as the raw bits `ty` stores.
+pub fn parse_literal(text: str, ty: u8) -> u64 fails { hooking.HookError } {
+    let t: str = text.trim()
+    if ty == TY_F32 || ty == TY_F64 {
+        let v: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => fail hooking.HookError { why: "`$t` is not a number" } }
+        return if ty == TY_F32 { std.f32.to_bits(v.to_f32()).to_u64() } else { std.f64.to_bits(v) }
+    }
+    if ty == TY_CSTR || ty == TY_STR || ty == TY_HEX { fail hooking.HookError { why: "only numbers can be compared or written" } }
+    if t == "true" { return 1u64 }
+    if t == "false" { return 0u64 }
+    let v: u64 = parse_offset(t)?
+    let size: u64 = type_size(ty)
+    if size < 8u64 {
+        let bits: u32 = (size * 8u64).to_u32()
+        let high: u64 = v >> bits
+        let all: u64 = std.u64.MAX >> bits
+        if high != 0u64 && !(t.starts_with("-") && high == all) { fail hooking.HookError { why: "`$t` does not fit the type" } }
+    }
+    v
+}
+
+/// `arg0->+4:f32=2.5`, `rax=1`, `ret=0`.
+pub fn compile_set(text: str, abi: i32, phase: u8) -> Op needs { hooking.Platform } fails { hooking.HookError } {
+    let at: u64 = text.len()
+    while at > 0u64 && text.byte(at - 1u64) != '=' { at -= 1u64 }
+    if at < 2u64 { fail hooking.HookError { why: "write `$text` as target=value" } }
+    let left: str = text[0u64..(at - 1u64)].trim()
+    let op: Op = compile_expr(left.clone(), abi, phase)?
+    if op.count != 1u64 || op.dyn != DYN_NONE { fail hooking.HookError { why: "only single numbers can be written: `$text`" } }
+    if op.offs.is_empty() {
+        if (op.base & BASE_ENTRY) != 0u8 {
+            fail hooking.HookError { why: "`$left` was consumed by the call; at return write ret, retf or through a pointer" }
+        }
+        if op.base == BASE_GPR && op.reg == 4u8 { fail hooking.HookError { why: "rsp cannot be written" } }
+    }
+    op.lit = parse_literal(text[at..text.len()].clone(), op.ty)?
+    op.kind = KIND_SET
+    op.label = left.clone()
+    op
+}
+
+/// `arg0==7`, `arg1->+4:f32>=10`: the hook acts only when every condition holds.
+pub fn compile_when(text: str, abi: i32) -> Op needs { hooking.Platform } fails { hooking.HookError } {
+    let at: u64 = 0u64
+    let width: u64 = 0u64
+    let cmp: u8 = CMP_EQ
+    while at < text.len() {
+        let c: u8 = text.byte(at)
+        let eq: bool = at + 1u64 < text.len() && text.byte(at + 1u64) == '='
+        if (c == '=' || c == '!') && eq {
+            cmp = if c == '=' { CMP_EQ } else { CMP_NE }
+            width = 2u64
+            break
+        }
+        if (c == '<' || c == '>') && !(at > 0u64 && text.byte(at - 1u64) == '-') {
+            cmp = if c == '<' { if eq { CMP_LE } else { CMP_LT } } else if eq { CMP_GE } else { CMP_GT }
+            width = if eq { 2u64 } else { 1u64 }
+            break
+        }
+        at += 1u64
+    }
+    if width == 0u64 || at == 0u64 { fail hooking.HookError { why: "a condition needs ==, !=, <, <=, > or >=: `$text`" } }
+    let op: Op = compile_expr(text[0u64..at].trim(), abi, PHASE_ENTER)?
+    if op.count != 1u64 { fail hooking.HookError { why: "conditions compare single numbers: `$text`" } }
+    op.lit = parse_literal(text[(at + width)..text.len()].clone(), op.ty)?
+    op.kind = KIND_WHEN
+    op.cmp = cmp
+    op
+}
+
+priv fn put_u64(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 { out.push(((v >> (i * 8u64).to_u32()) & 255u64).to_u8()) }
+}
+
+priv fn put_label(mut out: Vec<u8>, s: str) {
+    let n: u64 = std.num.min(s.len(), 255u64)
+    out.push(n.to_u8())
+    for i in 0..n { out.push(s.byte(i)) }
+}
+
+/// `[name][op count][ops..]`; refuses a program whose fixed-size captures cannot fit one record.
+pub fn encode_program(name: str, ops: Vec<Op>) -> Vec<u8> fails { hooking.HookError } {
+    if ops.len() > 64u64 { fail hooking.HookError { why: "at most 64 captures, writes and conditions per hook" } }
+    let fixed: [u64; 2] = [0u64, 0u64]
+    for i in 0..ops.len() {
+        if ops[i].dyn == DYN_NONE { fixed[ops[i].phase.to_u64()] += 12u64 + ops[i].count * type_size(ops[i].ty) }
+    }
+    if fixed[0] > 3500u64 || fixed[1] > 3500u64 { fail hooking.HookError { why: "captures do not fit one 4 KiB event; split the hook's captures" } }
+    let out: Vec<u8> = []
+    put_label(mut out, name)
+    out.push(ops.len().to_u8())
+    for i in 0..ops.len() {
+        if ops[i].offs.len() > 8u64 { fail hooking.HookError { why: "at most 8 pointer hops" } }
+        let len: u64 = OP_HEAD + ops[i].offs.len() * 8u64 + 1u64 + std.num.min(ops[i].label.len(), 255u64)
+        out.push((len & 255u64).to_u8())
+        out.push((len >> 8u32).to_u8())
+        out.push(ops[i].kind)
+        out.push(ops[i].phase)
+        out.push(ops[i].base)
+        out.push(ops[i].reg)
+        out.push(ops[i].ty)
+        out.push(ops[i].cmp)
+        out.push(ops[i].dyn)
+        out.push(ops[i].offs.len().to_u8())
+        put_u64(mut out, ops[i].imm)
+        put_u64(mut out, ops[i].count)
+        put_u64(mut out, ops[i].dyn_at)
+        put_u64(mut out, ops[i].lit)
+        for k in 0..ops[i].offs.len() { put_u64(mut out, ops[i].offs[k]) }
+        put_label(mut out, ops[i].label)
+    }
+    out
+}
+
+/// Byte offset of op `index`, whose length sits in its first two bytes.
+pub fn op_at(prog: [u8], index: u64) -> u64 {
+    let at: u64 = 2u64 + prog[0].to_u64()
+    for _ in 0..index { at += std.bytes.load_u16_le(prog, at).to_u64() }
+    at
+}
+
+pub fn op_count(prog: [u8]) -> u64 { prog[1u64 + prog[0].to_u64()].to_u64() }
+
+/// The frames one evaluation reads and writes. `entry` is the register state at entry;
+/// `leave` is empty at entry and the return state at return.
+priv fn frame_u64(entry: [u8], leave: [u8], at_entry: bool, offset: u64) -> u64 {
+    if at_entry { std.bytes.load_u64_le(entry, offset) } else { std.bytes.load_u64_le(leave, offset) }
+}
+
+/// True when the op reads the current frame's registers from the saved entry frame.
+priv fn uses_entry(phase: u8, base: u8) -> bool { phase == PHASE_ENTER || (base & BASE_ENTRY) != 0u8 }
+
+priv fn read_word(addr: u64) -> Option<u64> needs { hooking.Platform } {
+    let word: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    if hooking.Platform.rhp_mem_read(addr, mut word) != 8i64 { return .None }
+    .Some(std.bytes.load_u64_le(word, 0u64))
+}
+
+/// Where an op's bytes are: in memory at `addr`, or in a saved register at frame offset `addr`.
+@derive(Copy)
+struct Place { memory: bool, at_entry: bool, addr: u64, unreadable: bool }
+
+priv fn locate(prog: [u8], op: u64, phase: u8, rsp: u64, entry: [u8], leave: [u8]) -> Place needs { hooking.Platform } {
+    let base: u8 = prog[op + 4u64]
+    let reg: u64 = prog[op + 5u64].to_u64()
+    let ty: u8 = prog[op + 6u64]
+    let hops: u64 = prog[op + 9u64].to_u64()
+    let imm: u64 = std.bytes.load_u64_le(prog, op + 10u64)
+    let count: u64 = std.bytes.load_u64_le(prog, op + 18u64)
+    let at_entry: bool = uses_entry(phase, base)
+    let kind: u8 = base & 7u8
+    let by_pointer: bool = hops > 0u64 || ty == TY_CSTR || ty == TY_STR || ty == TY_HEX || count > 1u64
+    let value: u64 = 0u64
+    if kind == BASE_XMM {
+        if hops == 0u64 { return Place { memory: false, at_entry: at_entry, addr: reg * 32u64, unreadable: false } }
+        value = frame_u64(entry, leave, at_entry, reg * 32u64)
+    } else if kind == BASE_ADDR {
+        if hops == 0u64 { return Place { memory: true, at_entry: at_entry, addr: imm, unreadable: false } }
+        value = imm
+    } else if kind == BASE_STACK {
+        let slot: u64 = rsp.wrapping_add(imm)
+        if !by_pointer { return Place { memory: true, at_entry: at_entry, addr: slot, unreadable: false } }
+        let .Some(word) = read_word(slot) else { return Place { memory: true, at_entry: at_entry, addr: slot, unreadable: true } }
+        value = word
+    } else {
+        if !by_pointer { return Place { memory: false, at_entry: at_entry, addr: FRAME_GPR + reg * 8u64, unreadable: false } }
+        value = frame_u64(entry, leave, at_entry, FRAME_GPR + reg * 8u64)
+    }
+    if hops == 0u64 { return Place { memory: true, at_entry: at_entry, addr: value, unreadable: false } }
+    for k in 0..(hops - 1u64) {
+        let from: u64 = value.wrapping_add(std.bytes.load_u64_le(prog, op + OP_HEAD + k * 8u64))
+        let .Some(word) = read_word(from) else { return Place { memory: true, at_entry: at_entry, addr: from, unreadable: true } }
+        value = word
+    }
+    let last: u64 = std.bytes.load_u64_le(prog, op + OP_HEAD + (hops - 1u64) * 8u64)
+    Place { memory: true, at_entry: at_entry, addr: value.wrapping_add(last), unreadable: false }
+}
+
+/// Copies up to `len` bytes of `place` into `out[at..]`; returns how many were readable.
+priv fn copy_out(place: Place, len: u64, entry: [u8], leave: [u8], mut out: [u8], at: u64) -> u64 needs { hooking.Platform } {
+    if len == 0u64 { return 0u64 }
+    if place.memory {
+        let got: i64 = hooking.Platform.rhp_mem_read(place.addr, mut out[at..(at + len)])
+        return if got < 0i64 { 0u64 } else { got.to_u64() }
+    }
+    for i in 0..len {
+        out[at + i] = if place.at_entry { entry[place.addr + i] } else { leave[place.addr + i] }
+    }
+    len
+}
+
+/// The value at `place` as a zero-extended word, when all its bytes are readable.
+priv fn value_bits(place: Place, ty: u8, entry: [u8], leave: [u8]) -> Option<u64> needs { hooking.Platform } {
+    let word: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let size: u64 = type_size(ty)
+    if place.unreadable || copy_out(place, size, entry, leave, mut word, 0u64) != size { return .None }
+    .Some(std.bytes.load_u64_le(word, 0u64))
+}
+
+priv fn signed(bits: u64, ty: u8) -> i64 {
+    let size: u64 = type_size(ty)
+    if size == 8u64 { return std.u64.cast_signed(bits) }
+    let shift: u32 = (64u64 - size * 8u64).to_u32()
+    std.u64.cast_signed(bits << shift) >> shift.to_i64()
+}
+
+priv fn holds(cmp: u8, ty: u8, have: u64, want: u64) -> bool {
+    let less: bool = false
+    let equal: bool = false
+    if ty == TY_F32 || ty == TY_F64 {
+        let a: f64 = if ty == TY_F32 { std.f32.from_bits(have.to_u32()).to_f64() } else { std.f64.from_bits(have) }
+        let b: f64 = if ty == TY_F32 { std.f32.from_bits(want.to_u32()).to_f64() } else { std.f64.from_bits(want) }
+        if a != a || b != b { return cmp == CMP_NE }
+        less = a < b
+        equal = a == b
+    } else if ty >= TY_I8 && ty <= TY_I64 {
+        less = signed(have, ty) < signed(want, ty)
+        equal = signed(have, ty) == signed(want, ty)
+    } else {
+        let size: u64 = type_size(ty)
+        let mask: u64 = if size == 8u64 { std.u64.MAX } else { (1u64 << (size * 8u64).to_u32()) - 1u64 }
+        less = have < (want & mask)
+        equal = have == (want & mask)
+    }
+    if cmp == CMP_EQ { equal } else if cmp == CMP_NE { !equal } else if cmp == CMP_LT { less }
+    else if cmp == CMP_LE { less || equal } else if cmp == CMP_GT { !less && !equal } else { !less }
+}
+
+/// Appends one result `[op][status][nbytes u16][extra u64][bytes]`, its bytes already in place.
+priv fn finish_field(mut out: [u8], at: u64, op: u64, status: u8, nbytes: u64, extra: u64) -> u64 {
+    out[at] = op.to_u8()
+    out[at + 1u64] = status
+    out[at + 2u64] = (nbytes & 255u64).to_u8()
+    out[at + 3u64] = (nbytes >> 8u32).to_u8()
+    for i in 0..8u64 { out[at + 4u64 + i] = ((extra >> (i * 8u64).to_u32()) & 255u64).to_u8() }
+    at + 12u64 + nbytes
+}
+
+priv fn capture_one(prog: [u8], op: u64, index: u64, phase: u8, rsp: u64, entry: [u8], leave: [u8], mut out: [u8], at: u64) -> u64 needs { hooking.Platform } {
+    if at + 12u64 > out.len { return at }
+    let ty: u8 = prog[op + 6u64]
+    let dyn: u8 = prog[op + 8u64]
+    let count: u64 = std.bytes.load_u64_le(prog, op + 18u64)
+    let place: Place = locate(prog, op, phase, rsp, entry, leave)
+    if place.unreadable { return finish_field(mut out, at, index, STATUS_UNREADABLE, 0u64, place.addr) }
+    let room: u64 = out.len - at - 12u64
+    let want: u64 = count * type_size(ty)
+    let full: u64 = want
+    if dyn != DYN_NONE {
+        let from: u64 = std.bytes.load_u64_le(prog, op + 26u64)
+        let from_entry: bool = phase == PHASE_ENTER || (dyn & BASE_ENTRY) != 0u8
+        let raw: u64 = if (dyn & 7u8) == DYN_GPR {
+            frame_u64(entry, leave, from_entry, FRAME_GPR + from * 8u64)
+        } else {
+            read_word(rsp.wrapping_add(from)) ?? 0u64
+        }
+        // A negative length is recv's failure return: nothing arrived.
+        full = if std.u64.cast_signed(raw) < 0i64 { 0u64 } else { raw }
+        want = std.num.min(full, count)
+    }
+    let len: u64 = std.num.min(want, room)
+    let got: u64 = copy_out(place, len, entry, leave, mut out, at + 12u64)
+    if ty == TY_CSTR {
+        for i in 0..got {
+            if out[at + 12u64 + i] == 0u8 { return finish_field(mut out, at, index, STATUS_OK, i, 0u64) }
+        }
+        if got == 0u64 { return finish_field(mut out, at, index, STATUS_UNREADABLE, 0u64, place.addr) }
+        return finish_field(mut out, at, index, STATUS_TRUNCATED, got, 0u64)
+    }
+    if got == len && len == full { return finish_field(mut out, at, index, STATUS_OK, got, 0u64) }
+    if got < len {
+        if got == 0u64 { return finish_field(mut out, at, index, STATUS_UNREADABLE, 0u64, place.addr) }
+        if ty != TY_HEX && ty != TY_STR { return finish_field(mut out, at, index, STATUS_UNREADABLE, 0u64, place.addr.wrapping_add(got)) }
+    }
+    finish_field(mut out, at, index, STATUS_TRUNCATED, got, full)
+}
+
+/// Writes the op's literal, reporting the value it replaced.
+priv fn apply_set(prog: [u8], op: u64, index: u64, phase: u8, rsp: u64, mut entry: [u8], mut leave: [u8], mut out: [u8], at: u64) -> u64 needs { hooking.Platform } {
+    if at + 20u64 > out.len { return at }
+    let ty: u8 = prog[op + 6u64]
+    let size: u64 = type_size(ty)
+    let lit: u64 = std.bytes.load_u64_le(prog, op + 34u64)
+    let place: Place = locate(prog, op, phase, rsp, entry, leave)
+    if place.unreadable { return finish_field(mut out, at, index, STATUS_WRITE_FAILED, 0u64, place.addr) }
+    let had: u64 = copy_out(place, size, entry, leave, mut out, at + 12u64)
+    if had != size { return finish_field(mut out, at, index, STATUS_WRITE_FAILED, 0u64, place.addr) }
+    let bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    // A whole integer register takes the value sign- or zero-extended, as the callee would see it.
+    let wide: u64 = if ty >= TY_I8 && ty <= TY_I64 { std.i64.cast_unsigned(signed(lit, ty)) } else { lit }
+    for i in 0..8u64 { bytes[i] = ((wide >> (i * 8u64).to_u32()) & 255u64).to_u8() }
+    if place.memory {
+        if hooking.Platform.rhp_mem_write(place.addr, bytes[0u64..size]) != 0i32 {
+            return finish_field(mut out, at, index, STATUS_WRITE_FAILED, 0u64, place.addr)
+        }
+    } else {
+        let whole: u64 = if (prog[op + 4u64] & 7u8) == BASE_GPR { 8u64 } else { size }
+        for i in 0..whole {
+            if place.at_entry { entry[place.addr + i] = bytes[i] } else { leave[place.addr + i] = bytes[i] }
+        }
+    }
+    finish_field(mut out, at, index, STATUS_OK, size, 0u64)
+}
+
+/// Runs one phase of `prog`. Returns 1 when a condition filtered the call out, else the record
+/// length plus 2. (0 is what the caller sees if this traps.)
+pub fn run_program(prog: [u8], phase: u8, rsp: u64, mut entry: [u8], mut leave: [u8], mut out: [u8]) -> u64 needs { hooking.Platform } {
+    let n: u64 = op_count(prog)
+    let at: u64 = 0u64
+    let doubt: bool = false
+    let op: u64 = 2u64 + prog[0].to_u64()
+    for i in 0..n {
+        if prog[op + 2u64] == KIND_WHEN && prog[op + 3u64] == phase {
+            let place: Place = locate(prog, op, phase, rsp, entry, leave)
+            if value_bits(place, prog[op + 6u64], entry, leave) is .Some(have) {
+                if !holds(prog[op + 7u64], prog[op + 6u64], have, std.bytes.load_u64_le(prog, op + 34u64)) { return 1u64 }
+            } else {
+                // Unreadable is neither true nor false: report it and change nothing.
+                doubt = true
+                at = finish_field(mut out, at, i, STATUS_UNREADABLE, 0u64, place.addr)
+            }
+        }
+        op += std.bytes.load_u16_le(prog, op).to_u64()
+    }
+    op = 2u64 + prog[0].to_u64()
+    for i in 0..n {
+        if prog[op + 2u64] == KIND_CAP && prog[op + 3u64] == phase {
+            at = capture_one(prog, op, i, phase, rsp, entry, leave, mut out, at)
+        }
+        op += std.bytes.load_u16_le(prog, op).to_u64()
+    }
+    op = 2u64 + prog[0].to_u64()
+    for i in 0..n {
+        if !doubt && prog[op + 2u64] == KIND_SET && prog[op + 3u64] == phase {
+            at = apply_set(prog, op, i, phase, rsp, mut entry, mut leave, mut out, at)
+        }
+        op += std.bytes.load_u16_le(prog, op).to_u64()
+    }
+    at + 2u64
+}

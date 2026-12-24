@@ -1,0 +1,61 @@
+/// Installing and removing one inline hook. This is the reusable core: any library that owns a
+/// C-ABI function can put it in front of a native one and call the original through `trampoline`.
+namespace hooking
+
+pub struct Detour {
+    pub target: u64
+    pub patch_at: u64
+    /// Call this to run the original function.
+    pub trampoline: u64
+    pub patch: Vec<u8>
+    pub original: Vec<u8>
+    pub remove_map: Vec<u64>
+    pub form: str
+    pub inbound_check: str
+}
+
+/// Largest function swept for branches into the patch.
+priv const SWEEP_LIMIT: u64 = 1u64 << 20u32
+
+/// Patches the function at `target` to jump to `detour`, using the executable page `page`
+/// (from `Platform.rhp_alloc_near(target)`). On failure the function is left as it was.
+pub fn install(target: u64, detour: u64, page: u64, func_size: u64) -> Detour needs { Platform } fails { HookError } {
+    if page == 0u64 { fail HookError { why: "no executable page for the trampoline: ${last_error()}" } }
+    let size: u64 = if func_size > SWEEP_LIMIT { 0u64 } else { func_size }
+    let want: u64 = std.num.max(size, hooking.x86.PROLOGUE_WINDOW)
+    let code: Vec<u8> = read_memory(target, want)?
+    let plan: hooking.x86.Plan = try { hooking.x86.plan(code.view_of(), target, page, detour, size)? } catch { hooking.x86.Refused { why } => fail HookError { why: why.clone() } }
+    if Platform.rhp_code_write(page, plan.page.view_of()) != 0i32 { fail HookError { why: "cannot write the trampoline: ${last_error()}" } }
+    let status: i32 = Platform.rhp_patch(plan.patch_at, plan.patch.view_of(), plan.install_map.view_of())
+    if status != 0i32 {
+        // -2: the bytes were written but the page protection could not be put back.
+        if status == -2i32 {
+            let undone: i32 = Platform.rhp_patch(plan.patch_at, plan.original.view_of(), plan.remove_map.view_of())
+            if undone != 0i32 { fail HookError { why: "patch at ${hooking.x86.hex(plan.patch_at)} failed and could not be reverted: ${last_error()}" } }
+        }
+        fail HookError { why: "cannot patch ${hooking.x86.hex(plan.patch_at)}: ${last_error()}" }
+    }
+    let now: Vec<u8> = read_memory(plan.patch_at, plan.patch.len())?
+    if !std.bytes.eq(now.view_of(), plan.patch.view_of()) { fail HookError { why: "patch at ${hooking.x86.hex(plan.patch_at)} did not take" } }
+    Detour {
+        target: target,
+        patch_at: plan.patch_at,
+        trampoline: page,
+        patch: plan.patch.clone(),
+        original: plan.original.clone(),
+        remove_map: plan.remove_map.clone(),
+        form: plan.form.clone(),
+        inbound_check: plan.inbound_check.clone(),
+    }
+}
+
+/// Puts the original bytes back. Fails, changing nothing, if someone else has patched over ours.
+pub fn remove(patch_at: u64, patch: [u8], original: [u8], remove_map: [u64]) -> () needs { Platform } fails { HookError } {
+    let now: Vec<u8> = read_memory(patch_at, patch.len)?
+    if !std.bytes.eq(now.view_of(), patch) {
+        fail HookError { why: "bytes at ${hooking.x86.hex(patch_at)} are no longer our patch; another hooker changed them" }
+    }
+    if Platform.rhp_patch(patch_at, original, remove_map) != 0i32 {
+        fail HookError { why: "cannot restore ${hooking.x86.hex(patch_at)}: ${last_error()}" }
+    }
+}

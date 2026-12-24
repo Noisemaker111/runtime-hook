@@ -1,0 +1,348 @@
+/// x86-64 prologue decoding and relocation: the pure half of an inline hook. Given the bytes at
+/// a function, it plans the patch written over them and the trampoline that still runs them.
+/// Instruction lengths come from `binfmt`; this file classifies what must be rewritten.
+namespace hooking.x86
+
+/// How an instruction hands on control.
+@derive(Copy, Eq, Show)
+pub enum Flow { Next, Call, Jmp, Jcc, Ret, Trap, JmpIndirect, CallIndirect }
+
+/// Why a function cannot be hooked safely.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+@derive(Copy)
+pub struct Insn {
+    pub len: u64
+    pub flow: Flow
+    /// Offset of a RIP-relative disp32 inside the instruction, 0 when there is none.
+    pub disp_at: u64
+    /// Absolute destination of a direct branch.
+    pub target: u64
+    /// Condition code of a `Jcc`.
+    pub cc: u8
+    /// Padding that no path executes: int3 and the multi-byte nops.
+    pub padding: bool
+}
+
+fn sext32(v: u32) -> u64 {
+    if v >= 0x8000_0000u32 { v.to_u64().wrapping_add(0xFFFF_FFFF_0000_0000u64) } else { v.to_u64() }
+}
+
+fn sext8(v: u8) -> u64 {
+    if v >= 0x80u8 { v.to_u64().wrapping_add(0xFFFF_FFFF_FFFF_FF00u64) } else { v.to_u64() }
+}
+
+fn one_byte_has_modrm(op: u8) -> bool {
+    if op < 0x40u8 { return (op & 7u8) <= 3u8 }
+    op == 0x63u8 || op == 0x69u8 || op == 0x6Bu8 || (op >= 0x80u8 && op <= 0x8Fu8)
+        || op == 0xC0u8 || op == 0xC1u8 || op == 0xC6u8 || op == 0xC7u8 || (op >= 0xD0u8 && op <= 0xD3u8)
+        || (op >= 0xD8u8 && op <= 0xDFu8) || op == 0xF6u8 || op == 0xF7u8 || op == 0xFEu8 || op == 0xFFu8
+}
+
+fn two_byte_has_modrm(op: u8) -> bool {
+    !((op >= 0x05u8 && op <= 0x09u8) || op == 0x0Bu8 || op == 0x0Eu8 || (op >= 0x30u8 && op <= 0x37u8)
+        || op == 0x77u8 || (op >= 0x80u8 && op <= 0x8Fu8) || (op >= 0xA0u8 && op <= 0xA2u8)
+        || (op >= 0xA8u8 && op <= 0xAAu8) || (op >= 0xC8u8 && op <= 0xCFu8))
+}
+
+/// Decodes the instruction at `code[at]`, which executes at address `ip`.
+pub fn decode(code: [u8], at: u64, ip: u64) -> Insn fails { Refused } {
+    let len: u64 = binfmt.decode_instruction(code, at).len
+    if len == 0u64 { fail Refused { why: "undecodable instruction at ${hex(ip)}" } }
+    let p: u64 = at
+    let addr32: bool = false
+    let op66: bool = false
+    while binfmt.is_legacy_prefix(code[p]) || binfmt.is_rex(code[p]) {
+        if code[p] == 0x67u8 { addr32 = true }
+        if code[p] == 0x66u8 { op66 = true }
+        p += 1u64
+    }
+    let op: u8 = code[p]
+    let next: u64 = ip.wrapping_add(len)
+    let flow: Flow = Flow.Next
+    let target: u64 = 0u64
+    let cc: u8 = 0u8
+    let modrm: u64 = 0u64
+    let padding: bool = false
+    if op == 0xC5u8 {
+        if !(code[p + 2u64] == 0x77u8 && (code[p + 1u64] & 3u8) == 0u8) { modrm = p + 3u64 }
+    } else if op == 0xC4u8 {
+        if !(code[p + 3u64] == 0x77u8 && (code[p + 1u64] & 31u8) == 1u8) { modrm = p + 4u64 }
+    } else if op == 0x62u8 {
+        modrm = p + 5u64
+    } else if op == 0x0Fu8 {
+        let op2: u8 = code[p + 1u64]
+        if op2 == 0x38u8 || op2 == 0x3Au8 {
+            modrm = p + 3u64
+        } else if op2 >= 0x80u8 && op2 <= 0x8Fu8 {
+            if op66 { fail Refused { why: "16-bit branch at ${hex(ip)}" } }
+            flow = Flow.Jcc
+            cc = op2 & 15u8
+            target = next.wrapping_add(sext32(std.bytes.load_u32_le(code, p + 2u64)))
+        } else {
+            if op2 == 0x0Bu8 || op2 == 0xB9u8 || op2 == 0xFFu8 { flow = Flow.Trap }
+            if op2 == 0x1Fu8 { padding = true }
+            if two_byte_has_modrm(op2) { modrm = p + 2u64 }
+        }
+    } else {
+        if op == 0xE8u8 || op == 0xE9u8 {
+            if op66 { fail Refused { why: "16-bit branch at ${hex(ip)}" } }
+            flow = if op == 0xE8u8 { Flow.Call } else { Flow.Jmp }
+            target = next.wrapping_add(sext32(std.bytes.load_u32_le(code, p + 1u64)))
+        } else if op == 0xEBu8 {
+            flow = Flow.Jmp
+            target = next.wrapping_add(sext8(code[p + 1u64]))
+        } else if op >= 0x70u8 && op <= 0x7Fu8 {
+            flow = Flow.Jcc
+            cc = op & 15u8
+            target = next.wrapping_add(sext8(code[p + 1u64]))
+        } else if op >= 0xE0u8 && op <= 0xE3u8 {
+            fail Refused { why: "loop/jrcxz at ${hex(ip)} cannot be relocated" }
+        } else if op == 0xC2u8 || op == 0xC3u8 || op == 0xCAu8 || op == 0xCBu8 || op == 0xCFu8 {
+            flow = Flow.Ret
+        } else if op == 0xCCu8 {
+            flow = Flow.Trap
+            padding = true
+        } else if op == 0xF4u8 {
+            flow = Flow.Trap
+        } else if op == 0x90u8 {
+            padding = true
+        }
+        if one_byte_has_modrm(op) { modrm = p + 1u64 }
+        if op == 0xC7u8 && code[p + 1u64] == 0xF8u8 { fail Refused { why: "xbegin at ${hex(ip)} cannot be relocated" } }
+        if op == 0xFFu8 {
+            let group: u8 = (code[p + 1u64] >> 3u8) & 7u8
+            if group == 2u8 || group == 3u8 { flow = Flow.CallIndirect }
+            if group == 4u8 || group == 5u8 { flow = Flow.JmpIndirect }
+        }
+    }
+    let disp_at: u64 = 0u64
+    if modrm != 0u64 && (code[modrm] & 0xC7u8) == 0x05u8 {
+        if addr32 { fail Refused { why: "EIP-relative operand at ${hex(ip)}" } }
+        disp_at = modrm + 1u64 - at
+    }
+    Insn { len: len, flow: flow, disp_at: disp_at, target: target, cc: cc, padding: padding }
+}
+
+pub fn hex(v: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("0x")
+    let shift: u64 = 60u64
+    while shift > 0u64 && (v >> shift.to_u32()) == 0u64 { shift -= 4u64 }
+    loop {
+        out.push_byte(digits.byte((v >> shift.to_u32()) & 15u64))
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    out.to_str() ?? "0x?"
+}
+
+/// Everything needed to install and later remove one inline hook.
+pub struct Plan {
+    /// First patched byte (past a leading `endbr64`, so indirect-branch tracking still lands).
+    pub patch_at: u64
+    /// Bytes written over the function.
+    pub patch: Vec<u8>
+    /// The bytes they replace.
+    pub original: Vec<u8>
+    /// Code for the page at `page_at`: the relocated prologue, the way back and the relay.
+    pub page: Vec<u8>
+    /// Flat `(from, to)` pairs for threads caught inside the prologue while installing.
+    pub install_map: Vec<u64>
+    /// The same for removal: from the trampoline back to the prologue.
+    pub remove_map: Vec<u64>
+    /// `"near"` (5-byte jmp) or `"abs"` (14-byte jmp).
+    pub form: str
+    /// Whether the whole function was swept for branches into the patched bytes:
+    /// `"full"`, `"partial"` (an undecodable byte stopped it) or `"none"` (size unknown).
+    pub inbound_check: str
+}
+
+fn fits_rel32(from_next: u64, to: u64) -> bool {
+    let d: u64 = to.wrapping_sub(from_next)
+    d <= 0x7FFF_FFFFu64 || d >= 0xFFFF_FFFF_8000_0000u64
+}
+
+fn put_rel32(mut out: Vec<u8>, from_next: u64, to: u64) {
+    let d: u64 = to.wrapping_sub(from_next)
+    for i in 0..4u64 { out.push(((d >> (i * 8u64).to_u32()) & 255u64).to_u8()) }
+}
+
+fn put_u64(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 { out.push(((v >> (i * 8u64).to_u32()) & 255u64).to_u8()) }
+}
+
+/// `jmp qword [rip+0]` followed by the address.
+fn put_abs_jmp(mut out: Vec<u8>, to: u64) {
+    out.push(0xFFu8)
+    out.push(0x25u8)
+    for _ in 0..4u64 { out.push(0u8) }
+    put_u64(mut out, to)
+}
+
+/// A jump to `to` from code whose first byte runs at `here`.
+fn put_jmp(mut out: Vec<u8>, here: u64, to: u64) {
+    if fits_rel32(here.wrapping_add(5u64), to) {
+        out.push(0xE9u8)
+        put_rel32(mut out, here.wrapping_add(5u64), to)
+    } else {
+        put_abs_jmp(mut out, to)
+    }
+}
+
+/// Offset in the trampoline page of the relay that reaches a far detour.
+pub const RELAY_AT: u64 = 1024
+
+/// How many bytes of the function `plan` wants to look at when its size is unknown.
+pub const PROLOGUE_WINDOW: u64 = 64
+
+/// Plans a hook of the function at `target` to `detour`. `code` holds the bytes from `target`
+/// (the whole function when `func_size` is nonzero), `page_at` is a free executable page.
+pub fn plan(code: [u8], target: u64, page_at: u64, detour: u64, func_size: u64) -> Plan fails { Refused } {
+    let skip: u64 = if code.len >= 4u64 && std.bytes.load_u32_le(code, 0u64) == 0xFA1E_0FF3u32 { 4u64 } else { 0u64 }
+    let patch_at: u64 = target.wrapping_add(skip)
+    let relay_at: u64 = page_at.wrapping_add(RELAY_AT)
+    let near_detour: bool = fits_rel32(patch_at.wrapping_add(5u64), detour)
+    let near_relay: bool = fits_rel32(patch_at.wrapping_add(5u64), relay_at)
+    let patch_len: u64 = if near_detour || near_relay { 5u64 } else { 14u64 }
+
+    let starts: Vec<u64> = []
+    let off: u64 = skip
+    let ended: bool = false
+    while off - skip < patch_len {
+        let ip: u64 = target.wrapping_add(off)
+        if off >= code.len { fail Refused { why: "function at ${hex(target)} is shorter than the ${patch_len}-byte patch" } }
+        let insn: Insn = decode(code, off, ip)?
+        if ended && !insn.padding {
+            fail Refused { why: "function at ${hex(target)} ends after ${off - skip} bytes, too short for a ${patch_len}-byte patch" }
+        }
+        if !ended { starts.push(off) }
+        off += insn.len
+        if insn.flow == Flow.Ret || insn.flow == Flow.Trap || insn.flow == Flow.Jmp || insn.flow == Flow.JmpIndirect { ended = true }
+    }
+    let span: u64 = if off - skip > patch_len { off - skip } else { patch_len }
+    let span_end: u64 = skip + span
+
+    let inbound: str = "none"
+    if func_size > 0u64 {
+        inbound = "full"
+        let at: u64 = 0u64
+        while at < func_size && at < code.len {
+            let step: Option<Insn> = try { .Some(decode(code, at, target.wrapping_add(at))?) } catch { Refused { .. } => .None }
+            let .Some(insn) = step else {
+                inbound = "partial"
+                break
+            }
+            if insn.flow == Flow.Jmp || insn.flow == Flow.Jcc || insn.flow == Flow.Call {
+                let into: u64 = insn.target.wrapping_sub(patch_at)
+                if into > 0u64 && into < span {
+                    fail Refused { why: "code at ${hex(target.wrapping_add(at))} branches into the bytes to be patched" }
+                }
+            }
+            at += insn.len
+        }
+    }
+
+    let page: Vec<u8> = []
+    let install_map: Vec<u64> = []
+    let remove_map: Vec<u64> = []
+    let stopped: bool = false
+    for i in 0..starts.len() {
+        let at: u64 = starts[i]
+        let ip: u64 = target.wrapping_add(at)
+        let insn: Insn = decode(code, at, ip)?
+        let new_ip: u64 = page_at.wrapping_add(page.len())
+        if at > skip {
+            install_map.push(ip)
+            install_map.push(new_ip)
+        }
+        remove_map.push(new_ip)
+        remove_map.push(ip)
+        let inside: bool = insn.target.wrapping_sub(patch_at) < span
+        match insn.flow {
+            Flow.Call => {
+                if i + 1u64 != starts.len() { fail Refused { why: "call inside the patched bytes at ${hex(ip)} would return into them" } }
+                if inside { fail Refused { why: "call into the patched bytes at ${hex(ip)}" } }
+                if fits_rel32(new_ip.wrapping_add(5u64), insn.target) {
+                    page.push(0xE8u8)
+                    put_rel32(mut page, new_ip.wrapping_add(5u64), insn.target)
+                } else {
+                    page.push(0xFFu8)
+                    page.push(0x15u8)
+                    put_rel32(mut page, 0u64, 2u64)
+                    page.push(0xEBu8)
+                    page.push(0x08u8)
+                    put_u64(mut page, insn.target)
+                }
+            }
+            Flow.Jmp => {
+                if inside { fail Refused { why: "jump into the patched bytes at ${hex(ip)}" } }
+                put_jmp(mut page, new_ip, insn.target)
+            }
+            Flow.Jcc => {
+                if inside { fail Refused { why: "branch into the patched bytes at ${hex(ip)}" } }
+                if fits_rel32(new_ip.wrapping_add(6u64), insn.target) {
+                    page.push(0x0Fu8)
+                    page.push(0x80u8 | insn.cc)
+                    put_rel32(mut page, new_ip.wrapping_add(6u64), insn.target)
+                } else {
+                    page.push(0x70u8 | (insn.cc ^ 1u8))
+                    page.push(14u8)
+                    put_abs_jmp(mut page, insn.target)
+                }
+            }
+            _ => {
+                if insn.flow == Flow.CallIndirect && i + 1u64 != starts.len() {
+                    fail Refused { why: "call inside the patched bytes at ${hex(ip)} would return into them" }
+                }
+                if insn.disp_at == 0u64 {
+                    for k in 0..insn.len { page.push(code[at + k]) }
+                } else {
+                    let d_at: u64 = at + insn.disp_at
+                    let old: u64 = ip.wrapping_add(insn.len).wrapping_add(sext32(std.bytes.load_u32_le(code, d_at)))
+                    let into: u64 = old.wrapping_sub(patch_at)
+                    if into > 0u64 && into < span { fail Refused { why: "operand at ${hex(ip)} reads the bytes to be patched" } }
+                    let new_next: u64 = new_ip.wrapping_add(insn.len)
+                    if !fits_rel32(new_next, old) {
+                        fail Refused { why: "RIP-relative operand at ${hex(ip)} is out of reach of the trampoline" }
+                    }
+                    for k in 0..insn.disp_at { page.push(code[at + k]) }
+                    put_rel32(mut page, new_next, old)
+                    for k in (insn.disp_at + 4u64)..insn.len { page.push(code[at + k]) }
+                }
+            }
+        }
+        stopped = insn.flow == Flow.Ret || insn.flow == Flow.Trap || insn.flow == Flow.Jmp || insn.flow == Flow.JmpIndirect
+    }
+    if !stopped { put_jmp(mut page, page_at.wrapping_add(page.len()), target.wrapping_add(span_end)) }
+    if page.len() > RELAY_AT { fail Refused { why: "relocated prologue of ${hex(target)} is too large" } }
+    while page.len() < RELAY_AT { page.push(0xCCu8) }
+    put_abs_jmp(mut page, detour)
+
+    let patch: Vec<u8> = []
+    if near_detour {
+        patch.push(0xE9u8)
+        put_rel32(mut patch, patch_at.wrapping_add(5u64), detour)
+    } else if near_relay {
+        patch.push(0xE9u8)
+        put_rel32(mut patch, patch_at.wrapping_add(5u64), relay_at)
+    } else {
+        put_abs_jmp(mut patch, detour)
+    }
+    while patch.len() < span { patch.push(0xCCu8) }
+    let original: Vec<u8> = []
+    if span_end > code.len { fail Refused { why: "function at ${hex(target)} is shorter than the patch" } }
+    for k in skip..span_end { original.push(code[k]) }
+    Plan {
+        patch_at: patch_at,
+        patch: move patch,
+        original: move original,
+        page: move page,
+        install_map: move install_map,
+        remove_map: move remove_map,
+        form: if patch_len == 5u64 { "near" } else { "abs" },
+        inbound_check: move inbound,
+    }
+}

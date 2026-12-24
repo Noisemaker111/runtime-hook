@@ -1,0 +1,27 @@
+namespace hooking
+
+priv const MAPS: str = "555500000000-555500001000 r--p 00000000 fd:00 12 /opt/game dir/server\n555500001000-555500009000 r-xp 00001000 fd:00 12 /opt/game dir/server\n7f0000000000-7f0000028000 r--p 00000000 fd:00 99 /usr/lib/libc.so.6\n7f0000028000-7f00001b0000 r-xp 00028000 fd:00 99 /usr/lib/libc.so.6\n7ffd00000000-7ffd00021000 rw-p 00000000 00:00 0 [stack]\n"
+
+test "the memory map yields modules with their bases, spaces in paths included" {
+    let m = parse_modules(MAPS)?
+    assert m.len() == 2u64
+    assert m[0].path == "/opt/game dir/server" && m[0].name == "server" && m[0].base == 0x5555_0000_0000u64
+    assert m[0].executable(0x5555_0000_2000u64) && !m[0].executable(0x5555_0000_0000u64)
+    assert m[1].name == "libc.so.6"
+}
+
+fn pattern_refusal(text: str) -> str {
+    try {
+        let _ = parse_pattern(text)?
+        "accepted"
+    } catch { HookError { why } => why.clone() }
+}
+
+test "patterns take wildcards, and short or wildcard-led ones are refused" {
+    let p = parse_pattern("48 8b ?? e8")?
+    let hay: [u8] = [0x90u8, 0x48u8, 0x8Bu8, 0x05u8, 0xE8u8, 0x48u8, 0x8Bu8, 0x06u8, 0xE9u8]
+    let hits = find_pattern(hay, p)
+    assert hits.len() == 1u64 && hits[0] == 1u64
+    assert pattern_refusal("48 8b").contains("at least 4")
+    assert pattern_refusal("?? 8b 05 e8").contains("wildcard")
+}

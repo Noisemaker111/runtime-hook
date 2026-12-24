@@ -1,0 +1,8 @@
+Package {
+    name: "tests"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "hooking", allow_ffi: true }
+        Dep { name: "binfmt", source: .Blood }
+    ]
+}

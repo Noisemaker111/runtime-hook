@@ -1,0 +1,159 @@
+/// Records to JSON, on the library's own thread, away from the hooked program.
+namespace runtime_hook
+
+pub fn put_json_str(mut out: std.bytes.Bytes, s: str) { std.json.push_str(mut out, s) }
+
+priv fn put_hex_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let digits: str = "0123456789abcdef"
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4u8).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15u8).to_u64()))
+    }
+}
+
+priv fn put_float(mut out: std.bytes.Bytes, v: f64, narrow: bool) {
+    // JSON has no NaN or infinity: those are strings.
+    let text: str = if narrow { "${v.to_f32()}" } else { "$v" }
+    if v != v || v - v != 0.0f64 {
+        put_json_str(mut out, text)
+    } else {
+        out.push_str(text)
+    }
+}
+
+pub fn put_value(mut out: std.bytes.Bytes, ty: u8, bytes: [u8], at: u64) {
+    let size: u64 = type_size(ty)
+    let bits: u64 = 0u64
+    for i in 0..size { bits = bits | (bytes[at + i].to_u64() << (i * 8u64).to_u32()) }
+    if ty == TY_F32 {
+        put_float(mut out, std.f32.from_bits(bits.to_u32()).to_f64(), true)
+    } else if ty == TY_F64 {
+        put_float(mut out, std.f64.from_bits(bits), false)
+    } else if ty == TY_PTR {
+        put_json_str(mut out, hooking.x86.hex(bits))
+    } else if ty == TY_BOOL {
+        out.push_str(if bits != 0u64 { "true" } else { "false" })
+    } else if ty >= TY_I8 && ty <= TY_I64 {
+        let shift: u32 = (64u64 - size * 8u64).to_u32()
+        out.push_i64(std.u64.cast_signed(bits << shift) >> shift.to_i64())
+    } else {
+        out.push_u64(bits)
+    }
+}
+
+/// A scalar, an array, a string or a hex dump, by the op's type.
+pub fn put_typed(mut out: std.bytes.Bytes, ty: u8, count: u64, bytes: [u8]) {
+    if ty == TY_HEX {
+        out.push_byte('"')
+        put_hex_bytes(mut out, bytes)
+        out.push_byte('"')
+    } else if ty == TY_CSTR || ty == TY_STR {
+        try {
+            put_json_str(mut out, std.text.from_utf8_slice(bytes)?)
+        } catch {
+            std.Malformed { .. } => {
+                out.push_str("{\"not_utf8_hex\":\"")
+                put_hex_bytes(mut out, bytes)
+                out.push_str("\"}")
+            }
+        }
+    } else if count == 1u64 {
+        put_value(mut out, ty, bytes, 0u64)
+    } else {
+        out.push_byte('[')
+        let size: u64 = type_size(ty)
+        for i in 0..(bytes.len / size) {
+            if i > 0u64 { out.push_byte(',') }
+            put_value(mut out, ty, bytes, i * size)
+        }
+        out.push_byte(']')
+    }
+}
+
+pub fn put_result(mut out: std.bytes.Bytes, prog: [u8], op: u64, record: [u8], at: u64, is_set: bool) {
+    let ty: u8 = prog[op + 6u64]
+    let count: u64 = std.bytes.load_u64_le(prog, op + 18u64)
+    let status: u8 = record[at + 1u64]
+    let n: u64 = std.bytes.load_u16_le(record, at + 2u64).to_u64()
+    let extra: u64 = std.bytes.load_u64_le(record, at + 4u64)
+    let bytes: [u8] = record[(at + 12u64)..(at + 12u64 + n)]
+    if status == STATUS_UNREADABLE {
+        out.push_str("{\"error\":\"unreadable\",\"addr\":\"")
+        out.push_str(hooking.x86.hex(extra))
+        out.push_str("\"}")
+    } else if status == STATUS_WRITE_FAILED {
+        out.push_str("{\"error\":\"write failed\",\"addr\":\"")
+        out.push_str(hooking.x86.hex(extra))
+        out.push_str("\"}")
+    } else if is_set {
+        out.push_str("{\"old\":")
+        put_typed(mut out, ty, 1u64, bytes)
+        out.push_str(",\"new\":")
+        let lit: [u8] = prog[(op + 34u64)..(op + 34u64 + type_size(ty))]
+        put_typed(mut out, ty, 1u64, lit)
+        out.push_byte('}')
+    } else if status == STATUS_TRUNCATED {
+        out.push_str("{\"truncated\":true,\"length\":")
+        if extra == 0u64 { out.push_str("null") } else { out.push_u64(extra) }
+        out.push_str(",\"value\":")
+        put_typed(mut out, ty, count, bytes)
+        out.push_byte('}')
+    } else {
+        put_typed(mut out, ty, count, bytes)
+    }
+}
+
+/// One event line. `record` is the 32-byte header `host.c` wrote followed by the payload.
+pub fn format_event(prog: [u8], record: [u8]) -> std.bytes.Bytes {
+    let hook: u64 = std.bytes.load_u32_le(record, 0u64).to_u64()
+    let phase: u8 = record[4u64]
+    let tid: u64 = std.bytes.load_u32_le(record, 8u64).to_u64()
+    let len: u64 = std.bytes.load_u32_le(record, 12u64).to_u64()
+    let call: u64 = std.bytes.load_u64_le(record, 16u64)
+    let ts: u64 = std.bytes.load_u64_le(record, 24u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ev\":\"")
+    out.push_str(if phase == PHASE_ENTER { "enter" } else if phase == PHASE_LEAVE { "leave" } else { "error" })
+    out.push_str("\",\"hook\":")
+    out.push_u64(hook)
+    out.push_str(",\"name\":")
+    put_json_str(mut out, std.text.from_utf8_slice(prog[1u64..(1u64 + prog[0].to_u64())]) ?? "?")
+    out.push_str(",\"call\":")
+    out.push_u64(call)
+    out.push_str(",\"tid\":")
+    out.push_u64(tid)
+    out.push_str(",\"ts_ns\":")
+    out.push_u64(ts)
+    let body: [u8] = record[32u64..(32u64 + len)]
+    if phase != PHASE_ENTER && phase != PHASE_LEAVE {
+        out.push_str(",\"message\":")
+        put_json_str(mut out, std.text.from_utf8_slice(body) ?? "unprintable")
+        out.push_str("}\n")
+        return out
+    }
+    for pass in 0..2u64 {
+        out.push_str(if pass == 0u64 { ",\"values\":{" } else { ",\"set\":{" })
+        let at: u64 = 0u64
+        let first: bool = true
+        while at + 12u64 <= body.len {
+            let index: u64 = body[at].to_u64()
+            let op: u64 = op_at(prog, index)
+            let kind: u8 = prog[op + 2u64]
+            let n: u64 = std.bytes.load_u16_le(body, at + 2u64).to_u64()
+            let is_set: bool = kind == 1u8
+            if is_set == (pass == 1u64) {
+                if !first { out.push_byte(',') }
+                first = false
+                let label_at: u64 = op + 42u64 + prog[op + 9u64].to_u64() * 8u64
+                let label: [u8] = prog[(label_at + 1u64)..(label_at + 1u64 + prog[label_at].to_u64())]
+                put_json_str(mut out, std.text.from_utf8_slice(label) ?? "?")
+                out.push_byte(':')
+                put_result(mut out, prog, op, body, at, is_set)
+            }
+            at += 12u64 + n
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}\n")
+    out
+}

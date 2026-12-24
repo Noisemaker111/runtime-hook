@@ -1,0 +1,379 @@
+/// The commands the controller sends, and the three functions `host.c` calls.
+namespace runtime_hook
+
+pub shareable extern service Host {
+    fn rh_send(conn: u64, bytes: [u8]) -> i32 = "rh_send";
+    fn rh_subscribe(conn: u64) -> i32 = "rh_subscribe";
+    fn rh_hook_own(conn: u64, id: u64) -> i32 = "rh_hook_own";
+    fn rh_enter_address() -> u64 = "rh_enter_address";
+    fn rh_own_address() -> u64 = "rh_own_address";
+    fn rh_hook_limit() -> u64 = "rh_hook_limit";
+    fn rh_hook_reserve() -> u64 = "rh_hook_reserve";
+    fn rh_hook_publish(id: u64, target: u64, trampoline: u64, flags: u32, prog: [u8]) -> i32 = "rh_hook_publish";
+    fn rh_hook_activate(id: u64, patch_at: u64, patch_len: u64, info: [u8], undo: [u8]) -> i32 = "rh_hook_activate";
+    fn rh_hook_retire(id: u64) = "rh_hook_retire";
+    fn rh_hook_info(id: u64, mut out: [u8]) -> i64 = "rh_hook_info";
+    fn rh_hook_undo(id: u64, mut out: [u8]) -> i64 = "rh_hook_undo";
+    fn rh_hook_overlapping(addr: u64, len: u64) -> u64 = "rh_hook_overlapping";
+    fn rh_hook_counter(id: u64, which: u32) -> u64 = "rh_hook_counter";
+    fn rh_global_counter(which: u32) -> u64 = "rh_global_counter";
+}
+
+priv const WANT_LEAVE: u32 = 1
+priv const EMIT_ENTER: u32 = 2
+/// Where the per-hook thunk sits in the trampoline page.
+priv const THUNK_AT: u64 = 2048
+priv const BLOB_MAX: u64 = 16384
+
+priv fn words(bytes: [u8], key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if std.json.Cursor.new(bytes).get_field(key)? is .Some(array) {
+        let at: std.json.Cursor = array
+        while at.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    }
+    out
+}
+
+priv fn field(bytes: [u8], key: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(bytes).str_or(key, "")?
+}
+
+priv fn key_str(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    put_json_str(mut out, value)
+}
+
+priv fn key_u64(mut out: std.bytes.Bytes, key: str, value: u64) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(value)
+}
+
+priv fn key_addr(mut out: std.bytes.Bytes, key: str, value: u64) { key_str(mut out, key, hooking.x86.hex(value)) }
+
+priv fn put_le(mut out: Vec<u8>, v: u64, width: u64) {
+    for i in 0..width { out.push(((v >> (i * 8u64).to_u32()) & 255u64).to_u8()) }
+}
+
+priv fn compile_all(name: str, line: [u8], abi: i32) -> (Vec<u8>, bool) needs { hooking.Platform } fails { hooking.HookError, std.json.Bad } {
+    let ops: Vec<Op> = []
+    for text in words(line, "when")? { ops.push(compile_when(text.clone(), abi)?) }
+    for text in words(line, "cap")? { ops.push(labelled(text, abi, PHASE_ENTER)?) }
+    for text in words(line, "out")? { ops.push(labelled(text, abi, PHASE_LEAVE)?) }
+    for text in words(line, "set")? {
+        let phase: u8 = if text.starts_with("ret") { PHASE_LEAVE } else { PHASE_ENTER }
+        ops.push(compile_set(text.clone(), abi, phase)?)
+    }
+    for text in words(line, "set_out")? { ops.push(compile_set(text.clone(), abi, PHASE_LEAVE)?) }
+    let leaves: bool = false
+    for i in 0..ops.len() { if ops[i].phase == PHASE_LEAVE { leaves = true } }
+    (encode_program(name, ops)?, leaves)
+}
+
+/// `[label=]expression[:type]`.
+priv fn labelled(text: str, abi: i32, phase: u8) -> Op needs { hooking.Platform } fails { hooking.HookError } {
+    let at: Option<u64> = try { .Some(text.find("=")?) } catch { std.NotFound { .. } => .None }
+    if at is .Some(i) {
+        let op: Op = compile_expr(text[(i + 1u64)..text.len()].trim(), abi, phase)?
+        op.label = text[0u64..i].trim()
+        return move op
+    }
+    compile_expr(text.clone(), abi, phase)?
+}
+
+priv fn add_hook(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
+    let spec: str = field(line, "target")?
+    let name: str = field(line, "name")?
+    if name.len() == 0u64 { name = spec.clone() }
+    let target: hooking.Resolved = hooking.resolve(spec)?
+    let modules: Vec<hooking.Module> = hooking.loaded_modules()?
+    let executable: bool = false
+    let own: bool = false
+    let ours: u64 = Host.rh_own_address()
+    for i in 0..modules.len() {
+        if modules[i].executable(target.addr) {
+            executable = true
+            own = modules[i].holds(ours)
+        }
+    }
+    if !executable { fail hooking.HookError { why: "${hooking.x86.hex(target.addr)} is not code in any loaded module" } }
+    if own { fail hooking.HookError { why: "refusing to hook the hook library itself" } }
+    // The dispatcher calls these before it can tell it is re-entered.
+    let vital: [str; 4] = ["pthread_self", "__errno_location", "GetLastError", "SetLastError"]
+    for i in 0..4u64 {
+        if hooking.Platform.rhp_dlsym(std.bytes.of_str(vital[i]).view_of()) == target.addr || target.symbol == vital[i] {
+            fail hooking.HookError { why: "refusing to hook ${vital[i]}: every hook needs it to work" }
+        }
+    }
+    let other: u64 = Host.rh_hook_overlapping(target.addr, 1u64)
+    if other != 0u64 { fail hooking.HookError { why: "already hooked: hook $other covers ${hooking.x86.hex(target.addr)}" } }
+
+    let abi: i32 = hooking.Platform.rhp_abi()
+    let (prog, leaves) = compile_all(name, line, abi)?
+    let flags: u32 = if leaves { EMIT_ENTER | WANT_LEAVE } else { EMIT_ENTER }
+    let id: u64 = Host.rh_hook_reserve()
+    if id == 0u64 { fail hooking.HookError { why: "the hook table is full" } }
+    let page: u64 = hooking.Platform.rhp_alloc_near(target.addr)
+    if page == 0u64 { fail hooking.HookError { why: "no executable page: ${hooking.last_error()}" } }
+    // push <id>; jmp [rip] -> the shared entry stub
+    let thunk: Vec<u8> = []
+    thunk.push(0x68u8)
+    put_le(mut thunk, id, 4u64)
+    thunk.push(0xFFu8)
+    thunk.push(0x25u8)
+    put_le(mut thunk, 0u64, 4u64)
+    put_le(mut thunk, Host.rh_enter_address(), 8u64)
+    if hooking.Platform.rhp_code_write(page + THUNK_AT, thunk.view_of()) != 0i32 {
+        fail hooking.HookError { why: "cannot write the thunk: ${hooking.last_error()}" }
+    }
+    if Host.rh_hook_publish(id, target.addr, page, flags, prog.view_of()) != 0i32 { fail hooking.HookError { why: "out of memory" } }
+    let d: hooking.Detour = hooking.install(target.addr, page + THUNK_AT, page, target.size)?
+
+    let info: std.bytes.Bytes = std.bytes.Bytes.new()
+    info.push_str("\"id\":")
+    info.push_u64(id)
+    key_str(mut info, "name", name)
+    key_addr(mut info, "target", target.addr)
+    key_str(mut info, "module", target.module)
+    key_str(mut info, "symbol", target.symbol)
+    key_str(mut info, "patch", d.form)
+    key_str(mut info, "inbound_check", d.inbound_check)
+    info.push_str(",\"returns\":")
+    info.push_str(if leaves { "true" } else { "false" })
+
+    let undo: Vec<u8> = []
+    put_le(mut undo, d.patch_at, 8u64)
+    put_le(mut undo, d.patch.len(), 2u64)
+    for i in 0..d.patch.len() { undo.push(d.patch[i]) }
+    for i in 0..d.original.len() { undo.push(d.original[i]) }
+    put_le(mut undo, d.remove_map.len(), 2u64)
+    for i in 0..d.remove_map.len() { put_le(mut undo, d.remove_map[i], 8u64) }
+    if Host.rh_hook_activate(id, d.patch_at, d.patch.len(), info.view_of(), undo.view_of()) != 0i32 {
+        hooking.remove(d.patch_at, d.patch.view_of(), d.original.view_of(), d.remove_map.view_of())?
+        fail hooking.HookError { why: "out of memory; the hook was removed again" }
+    }
+    // A scoped hook goes when the connection that made it goes.
+    if field(line, "scope")? == "connection" && Host.rh_hook_own(conn, id) != 0i32 {
+        drop_hook(id)?
+        fail hooking.HookError { why: "one connection can own at most 16 hooks" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,")
+    out.push_bytes(info.view_of())
+    out.push_str("}")
+    out
+}
+
+priv fn drop_hook(id: u64) -> () needs { hooking.Platform, Host } fails { hooking.HookError } {
+    let buf: Vec<u8> = hooking.zeroed(BLOB_MAX)
+    let n: i64 = Host.rh_hook_undo(id, mut buf.items.slice_mut(0u64, BLOB_MAX))
+    if n < 0i64 { fail hooking.HookError { why: "no active hook $id" } }
+    if n.to_u64() > BLOB_MAX { fail hooking.HookError { why: "hook $id has an oversized undo record" } }
+    let b: [u8] = buf.view_of()
+    let patch_at: u64 = std.bytes.load_u64_le(b, 0u64)
+    let len: u64 = std.bytes.load_u16_le(b, 8u64).to_u64()
+    let after: u64 = 10u64 + 2u64 * len
+    let count: u64 = std.bytes.load_u16_le(b, after).to_u64()
+    let map: Vec<u64> = []
+    for i in 0..count { map.push(std.bytes.load_u64_le(b, after + 2u64 + i * 8u64)) }
+    hooking.remove(patch_at, b[10u64..(10u64 + len)], b[(10u64 + len)..after], map.view_of())?
+    Host.rh_hook_retire(id)
+}
+
+priv fn unhook(line: [u8]) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
+    let which: str = field(line, "id")?
+    let removed: Vec<u64> = []
+    if which == "all" {
+        let probe: Vec<u8> = hooking.zeroed(BLOB_MAX)
+        for id in 1u64..Host.rh_hook_limit() {
+            if Host.rh_hook_undo(id, mut probe.items.slice_mut(0u64, BLOB_MAX)) >= 0i64 {
+                drop_hook(id)?
+                removed.push(id)
+            }
+        }
+    } else {
+        let id: u64 = try { std.num.parse_u64(which)? } catch {
+            std.Malformed { .. } => fail hooking.HookError { why: "unhook takes a hook id or `all`" },
+            std.Overflow => fail hooking.HookError { why: "no such hook" },
+        }
+        drop_hook(id)?
+        removed.push(id)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"removed\":[")
+    for i in 0..removed.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_u64(removed[i])
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn list_hooks() -> std.bytes.Bytes needs { Host } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"hooks\":[")
+    let first: bool = true
+    let buf: Vec<u8> = hooking.zeroed(BLOB_MAX)
+    for id in 1u64..Host.rh_hook_limit() {
+        let n: i64 = Host.rh_hook_info(id, mut buf.items.slice_mut(0u64, BLOB_MAX))
+        if n < 0i64 || n.to_u64() > BLOB_MAX { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('{')
+        out.push_bytes(buf.view_of()[0u64..n.to_u64()])
+        key_u64(mut out, "calls", Host.rh_hook_counter(id, 0u32))
+        key_u64(mut out, "events", Host.rh_hook_counter(id, 1u32))
+        key_u64(mut out, "dropped", Host.rh_hook_counter(id, 2u32))
+        key_u64(mut out, "filtered", Host.rh_hook_counter(id, 3u32))
+        key_u64(mut out, "errors", Host.rh_hook_counter(id, 4u32))
+        out.push_byte('}')
+    }
+    out.push_str("]")
+    key_u64(mut out, "dropped_total", Host.rh_global_counter(0u32))
+    key_u64(mut out, "reentrant_skipped", Host.rh_global_counter(1u32))
+    key_u64(mut out, "abandoned_returns", Host.rh_global_counter(2u32))
+    out.push_str("}")
+    out
+}
+
+priv fn list_modules() -> std.bytes.Bytes needs { hooking.Platform } fails { hooking.HookError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"modules\":[")
+    let modules: Vec<hooking.Module> = hooking.loaded_modules()?
+    for i in 0..modules.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"base\":\"")
+        out.push_str(hooking.x86.hex(modules[i].base))
+        out.push_str("\"")
+        key_str(mut out, "name", modules[i].name)
+        key_str(mut out, "path", modules[i].path)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn list_symbols(line: [u8]) -> std.bytes.Bytes needs { hooking.Platform } fails { hooking.HookError, std.json.Bad } {
+    let filter: str = field(line, "filter")?
+    let modules: Vec<hooking.Module> = hooking.loaded_modules()?
+    let at: u64 = hooking.find_module(modules, field(line, "module")?)?
+    let found: Vec<hooking.Symbol> = hooking.module_symbols(modules[at], filter, false)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true")
+    key_str(mut out, "module", modules[at].name)
+    out.push_str(",\"symbols\":[")
+    let first: bool = true
+    for s in found {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"name\":")
+        put_json_str(mut out, s.name)
+        key_addr(mut out, "rva", s.rva)
+        key_addr(mut out, "addr", modules[at].base + s.rva)
+        key_u64(mut out, "size", s.size)
+        out.push_str(",\"code\":")
+        out.push_str(if s.code { "true}" } else { "false}" })
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn resolve_target(line: [u8]) -> std.bytes.Bytes needs { hooking.Platform } fails { hooking.HookError, std.json.Bad } {
+    let r: hooking.Resolved = hooking.resolve(field(line, "target")?)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true")
+    key_addr(mut out, "addr", r.addr)
+    key_str(mut out, "module", r.module)
+    key_str(mut out, "symbol", r.symbol)
+    key_u64(mut out, "size", r.size)
+    out.push_str("}")
+    out
+}
+
+/// `read` and `write`: a capture program with no registers, run once, now.
+priv fn memory_command(line: [u8], write: bool) -> std.bytes.Bytes needs { hooking.Platform } fails { hooking.HookError, std.json.Bad } {
+    let text: str = field(line, "expr")?
+    let abi: i32 = hooking.Platform.rhp_abi()
+    let op: Op = if write { compile_set(text, abi, PHASE_ENTER)? } else { compile_expr(text, abi, PHASE_ENTER)? }
+    if (op.base & 7u8) != 3u8 || op.dyn != 0u8 {
+        fail hooking.HookError { why: "outside a hook there are no registers: start from @symbol or 0xADDRESS" }
+    }
+    let ops: Vec<Op> = [move op]
+    let prog: Vec<u8> = encode_program("", ops)?
+    let entry: Vec<u8> = hooking.zeroed(656u64)
+    let leave: Vec<u8> = []
+    let record: Vec<u8> = hooking.zeroed(4096u64)
+    let got: u64 = run_program(prog.view_of(), PHASE_ENTER, 0u64, mut entry.items.slice_mut(0u64, 656u64), mut leave.items.slice_mut(0u64, 0u64), mut record.items.slice_mut(0u64, 4096u64))
+    if got < 14u64 { fail hooking.HookError { why: "nothing was read" } }
+    let status: u8 = record[1]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(if status == STATUS_UNREADABLE || status == STATUS_WRITE_FAILED { "{\"ok\":false,\"error\":\"memory access failed\",\"value\":" } else { "{\"ok\":true,\"value\":" })
+    put_result(mut out, prog.view_of(), op_at(prog.view_of(), 0u64), record.view_of(), 0u64, write)
+    out.push_str("}")
+    out
+}
+
+priv fn pong(line: [u8]) -> std.bytes.Bytes needs { hooking.Platform } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true")
+    key_u64(mut out, "pid", hooking.Platform.rhp_pid().to_u64())
+    key_u64(mut out, "now_ns", hooking.Platform.rhp_now_ns())
+    key_str(mut out, "abi", if hooking.Platform.rhp_abi() == 0i32 { "sysv" } else { "win64" })
+    let _ = line
+    out.push_str("}")
+    out
+}
+
+priv fn run_command(conn: u64, line: [u8]) -> std.bytes.Bytes needs { hooking.Platform, Host } fails { hooking.HookError, std.json.Bad } {
+    let cmd: str = field(line, "cmd")?
+    if cmd == "ping" { return pong(line) }
+    if cmd == "hook" { return add_hook(conn, line)? }
+    if cmd == "unhook" { return unhook(line)? }
+    if cmd == "list" { return list_hooks() }
+    if cmd == "modules" { return list_modules()? }
+    if cmd == "symbols" { return list_symbols(line)? }
+    if cmd == "resolve" { return resolve_target(line)? }
+    if cmd == "read" { return memory_command(line, false)? }
+    if cmd == "write" { return memory_command(line, true)? }
+    if cmd == "events" {
+        if Host.rh_subscribe(conn) != 0i32 { fail hooking.HookError { why: "another client is already reading events" } }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"streaming\":true}")
+        return out
+    }
+    fail hooking.HookError { why: "unknown command `$cmd`" }
+}
+
+priv fn refusal(why: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    put_json_str(mut out, why)
+    out.push_str("}")
+    out
+}
+
+@export("rhb_command")
+pub fn rhb_command(conn: u64, line: [u8]) -> u64 needs { hooking.Platform, Host } {
+    let reply: std.bytes.Bytes = try { run_command(conn, line)? } catch {
+        hooking.HookError { why } => refusal(why.clone()),
+        std.json.Bad { .. } => refusal("the command is not the JSON this expects"),
+    }
+    reply.push_byte('\n')
+    let _ = Host.rh_send(conn, reply.view_of())
+    1u64
+}
+
+@export("rhb_capture")
+pub fn rhb_capture(prog: [u8], phase: u32, rsp: u64, mut entry: [u8], mut leave: [u8], mut out: [u8]) -> u64 needs { hooking.Platform } {
+    run_program(prog, phase.to_u8(), rsp, mut entry, mut leave, mut out)
+}
+
+@export("rhb_format")
+pub fn rhb_format(conn: u64, prog: [u8], record: [u8]) -> u64 needs { Host } {
+    let line: std.bytes.Bytes = format_event(prog, record)
+    let _ = Host.rh_send(conn, line.view_of())
+    1u64
+}
