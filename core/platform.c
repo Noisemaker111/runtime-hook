@@ -262,7 +262,7 @@ int32_t rhp_code_write(uint64_t addr, const uint8_t *src, size_t n) {
 /* Stop the world. Every other thread takes a real-time signal and parks on a futex; on
    release it moves its own instruction pointer out of the bytes that changed. */
 static _Atomic uint32_t rhp_stop_generation; /* odd while a stop is in progress */
-static _Atomic uint32_t rhp_parked_count;
+static _Atomic uint32_t rhp_parked_count, rhp_parked_slots;
 static _Atomic uint32_t rhp_left_count;
 static uint32_t rhp_parked_tids[RHP_MAX_THREADS];
 static uint32_t rhp_signalled[RHP_MAX_THREADS];
@@ -285,8 +285,10 @@ static void rhp_stop_handler(int sig, siginfo_t *info, void *context) {
     int saved = errno;
     uint32_t generation = atomic_load(&rhp_stop_generation);
     if (generation & 1) {
-        uint32_t slot = atomic_fetch_add(&rhp_parked_count, 1);
+        /* Named before counted: once the count is full, every name is there to read. */
+        uint32_t slot = atomic_fetch_add(&rhp_parked_slots, 1);
         if (slot < RHP_MAX_THREADS) rhp_parked_tids[slot] = (uint32_t)syscall(SYS_gettid);
+        atomic_fetch_add(&rhp_parked_count, 1);
         rhp_futex_wake(&rhp_parked_count);
         while (atomic_load(&rhp_stop_generation) == generation) rhp_futex_wait(&rhp_stop_generation, generation, NULL);
         ucontext_t *u = context;
@@ -394,6 +396,8 @@ static int rhp_stop_world(uint64_t lo, uint64_t hi, const uint64_t *map, size_t 
     }
     memcpy(rhp_stop_map, map, words * sizeof *map);
     rhp_stop_words = words;
+    memset(rhp_parked_tids, 0, sizeof rhp_parked_tids);
+    atomic_store(&rhp_parked_slots, 0);
     atomic_store(&rhp_parked_count, 0);
     atomic_store(&rhp_left_count, 0);
     atomic_fetch_add(&rhp_stop_generation, 1);
@@ -415,7 +419,7 @@ static int rhp_stop_world(uint64_t lo, uint64_t hi, const uint64_t *map, size_t 
         }
         if (added == 0 || rhp_now_ns() >= deadline) break;
     }
-    uint32_t parked = atomic_load(&rhp_parked_count);
+    uint32_t parked = atomic_load(&rhp_parked_slots);
     if (parked > RHP_MAX_THREADS) parked = RHP_MAX_THREADS;
     for (uint32_t i = 0; i < signalled; i++) {
         uint32_t tid = rhp_signalled[i];
